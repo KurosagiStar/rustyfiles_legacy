@@ -39,11 +39,49 @@ impl Default for ClockFormats {
     }
 }
 
+/// Locale day-of-week and month names (`0 = Monday .. 6 = Sunday`, `0 = January .. 11 = December`), matching Windows `LOCALE_S*NAME1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocaleNames {
+    pub days_full: [String; 7],
+    pub days_short: [String; 7],
+    pub months_full: [String; 12],
+    pub months_short: [String; 12],
+}
+
+impl Default for LocaleNames {
+    fn default() -> Self {
+        Self {
+            days_full: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map(String::from),
+            days_short: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(String::from),
+            months_full: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"].map(String::from),
+            months_short: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].map(String::from),
+        }
+    }
+}
+
+/// Day of week for a Gregorian calendar date, `0 = Monday .. 6 = Sunday` (Sakamoto's algorithm).
+pub fn weekday_mon0(year: u16, month: u8, day: u8) -> usize {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let m = (month as usize).clamp(1, 12);
+    let d = i32::from(day.clamp(1, 31));
+    let mut y = i32::from(year);
+    if m < 3 {
+        y -= 1;
+    }
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + T[m - 1] + d).rem_euclid(7) as usize;
+    (sun0 + 6) % 7
+}
+
 /// Fills a Windows time or date pattern. Understood: `d dd` (day), `M MM` (month number), `y yy yyyy` (year), `h hh` (12 hour clock),
-/// `H HH` (24 hour clock), `m mm`, `s ss`, `t tt` (first letter of, or the whole AM / PM word) and `'quoted text'`. A month or day
-/// NAME (`MMM`, `dddd`) would need the locale's word lists: those are written as their number, which keeps the line short and
-/// readable (the taskbar's own short date never has them). Anything else is copied as it is.
+/// `H HH` (24 hour clock), `m mm`, `s ss`, `t tt` (first letter of, or the whole AM / PM word) and `'quoted text'`. Without
+/// [`LocaleNames`] (`format_pattern`), `ddd`/`dddd` and `MMM`/`MMMM` fall back to numbers; use [`format_pattern_named`] to resolve
+/// weekday and month names in the user's locale (issue 1664). Anything else is copied as it is.
 pub fn format_pattern(pattern: &str, t: &ClockTime, am: &str, pm: &str) -> String {
+    format_pattern_named(pattern, t, am, pm, None)
+}
+
+/// Like [`format_pattern`], resolving `ddd`/`dddd` (short/full weekday) and `MMM`/`MMMM` (short/full month) when `names` is given.
+pub fn format_pattern_named(pattern: &str, t: &ClockTime, am: &str, pm: &str, names: Option<&LocaleNames>) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -79,8 +117,18 @@ pub fn format_pattern(pattern: &str, t: &ClockTime, am: &str, pm: &str) -> Strin
         let hour12 = if t.hour.is_multiple_of(12) { 12 } else { t.hour % 12 };
         let two = |v: u32| format!("{v:02}");
         match c {
-            'd' => out.push_str(&if n == 1 { t.day.to_string() } else { two(t.day as u32) }),
-            'M' => out.push_str(&if n == 1 { t.month.to_string() } else { two(t.month as u32) }),
+            'd' => match (n, names) {
+                (1, _) => out.push_str(&t.day.to_string()),
+                (3, Some(ln)) => out.push_str(&ln.days_short[weekday_mon0(t.year, t.month, t.day)]),
+                (4.., Some(ln)) => out.push_str(&ln.days_full[weekday_mon0(t.year, t.month, t.day)]),
+                _ => out.push_str(&two(t.day as u32)),
+            },
+            'M' => match (n, names) {
+                (1, _) => out.push_str(&t.month.to_string()),
+                (3, Some(ln)) => out.push_str(&ln.months_short[(t.month as usize).clamp(1, 12) - 1]),
+                (4.., Some(ln)) => out.push_str(&ln.months_full[(t.month as usize).clamp(1, 12) - 1]),
+                _ => out.push_str(&two(t.month as u32)),
+            },
             'y' => match n {
                 1 => out.push_str(&(t.year % 100).to_string()),
                 2 => out.push_str(&two((t.year % 100) as u32)),
@@ -213,54 +261,6 @@ pub fn system_formats() -> ClockFormats {
     }
 }
 
-/// Whether a Windows date pattern contains unquoted day-of-week (`ddd`/`dddd`) or
-/// month-name (`MMM`/`MMMM`) tokens that require locale word tables.
-pub fn pattern_has_word_tokens(pattern: &str) -> bool {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' {
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if chars.get(i + 1) == Some(&'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if matches!(c, 'd' | 'M') {
-            let mut n = 1;
-            while chars.get(i + n) == Some(&c) {
-                n += 1;
-            }
-            if n >= 3 {
-                return true;
-            }
-            i += n;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Today's date in the user's short form via `GetDateFormatEx(DATE_SHORTDATE)`, preserving
-/// localised day-of-week and month names when configured in Windows regional settings.
-pub fn short_date_formatted() -> Option<String> {
-    use windows::Win32::Globalization::{DATE_SHORTDATE, GetDateFormatEx};
-    let mut buf = [0u16; 128];
-    // SAFETY: `buf` is a valid writable UTF-16 buffer; null pointers select the user's default locale and current date.
-    let n = unsafe { GetDateFormatEx(windows::core::PCWSTR::null(), DATE_SHORTDATE, None, windows::core::PCWSTR::null(), Some(&mut buf), windows::core::PCWSTR::null()) };
-    (n > 1).then(|| crate::wide::from_wide(&buf)).filter(|s| !s.is_empty())
-}
-
 /// Today's date in the user's long form ("20 Kasım 2026 Perşembe", "Thursday, November 20, 2026"), as Windows' taskbar clock
 /// shows it in its tooltip. `None` when Windows cannot say.
 pub fn long_date() -> Option<String> {
@@ -268,6 +268,18 @@ pub fn long_date() -> Option<String> {
     let mut buf = [0u16; 128];
     let n = unsafe { GetDateFormatEx(windows::core::PCWSTR::null(), DATE_LONGDATE, None, windows::core::PCWSTR::null(), Some(&mut buf), windows::core::PCWSTR::null()) };
     (n > 1).then(|| crate::wide::from_wide(&buf)).filter(|s| !s.is_empty())
+}
+
+/// Reads the user's locale weekday and month names via `GetLocaleInfoEx`, falling back to English defaults per entry (issue 1664).
+pub fn locale_names() -> LocaleNames {
+    use windows::Win32::Globalization::{LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SDAYNAME1, LOCALE_SMONTHNAME1};
+    let d = LocaleNames::default();
+    LocaleNames {
+        days_full: std::array::from_fn(|i| locale_string(LOCALE_SDAYNAME1 + i as u32).unwrap_or_else(|| d.days_full[i].clone())),
+        days_short: std::array::from_fn(|i| locale_string(LOCALE_SABBREVDAYNAME1 + i as u32).unwrap_or_else(|| d.days_short[i].clone())),
+        months_full: std::array::from_fn(|i| locale_string(LOCALE_SMONTHNAME1 + i as u32).unwrap_or_else(|| d.months_full[i].clone())),
+        months_short: std::array::from_fn(|i| locale_string(LOCALE_SABBREVMONTHNAME1 + i as u32).unwrap_or_else(|| d.months_short[i].clone())),
+    }
 }
 
 /// The clock as the island shows it now, with or without the seconds (with them the time is in the user's long form). The
@@ -279,16 +291,16 @@ pub fn system_lines(seconds: bool) -> ClockLines {
     if seconds {
         f.time = locale_string(LOCALE_STIMEFORMAT).unwrap_or_else(|| "HH:mm:ss".into());
     }
-    let mut out = lines(&local_time(), &f);
-    // Issue #1664: when the user's Windows short-date format includes day-of-week or
-    // month names (`ddd`/`dddd`, `MMM`/`MMMM`), delegate to `GetDateFormatEx` so Windows
-    // renders the localised words instead of falling back to numbers.
-    if pattern_has_word_tokens(&f.date)
-        && let Some(date) = short_date_formatted()
-    {
-        out.date = date;
+    let t = local_time();
+    if f.date.contains("ddd") || f.date.contains("MMM") {
+        let names = locale_names();
+        ClockLines {
+            time: format_pattern_named(&f.time, &t, &f.am, &f.pm, Some(&names)),
+            date: format_pattern_named(&f.date, &t, &f.am, &f.pm, Some(&names)),
+        }
+    } else {
+        lines(&t, &f)
     }
-    out
 }
 
 #[cfg(test)]
@@ -355,15 +367,27 @@ mod tests {
     }
 
     #[test]
-    fn word_tokens_are_detected_outside_quotes() {
-        assert!(!pattern_has_word_tokens("dd.MM.yyyy"));
-        assert!(!pattern_has_word_tokens("M/d/yyyy"));
-        assert!(!pattern_has_word_tokens("'ddd' dd.MM.yyyy"));
-        assert!(!pattern_has_word_tokens("'it''s MMM' dd.MM.yyyy"));
-        assert!(pattern_has_word_tokens("ddd, dd.MM.yyyy"));
-        assert!(pattern_has_word_tokens("dddd d MMM yyyy"));
-        assert!(pattern_has_word_tokens("dd-MMM-yy"));
-        assert!(pattern_has_word_tokens("MMMM yyyy"));
+    fn named_patterns_resolve_weekday_and_month_names() {
+        let names = LocaleNames::default();
+        // 2026-11-12 is Thursday (mon0 = 3); 2026-12-09 is Wednesday (mon0 = 2); 2024-02-29 is leap-day Thursday
+        let t = at(14, 5);
+        assert_eq!(weekday_mon0(2026, 11, 12), 3);
+        assert_eq!(weekday_mon0(2026, 12, 9), 2);
+        assert_eq!(weekday_mon0(2024, 2, 29), 3);
+        let dec9 = ClockTime { year: 2026, month: 12, day: 9, ..t };
+        assert_eq!(format_pattern_named("ddd, MMMM d, yyyy", &dec9, "AM", "PM", Some(&names)), "Wed, December 9, 2026");
+        assert_eq!(format_pattern_named("ddd, d MMM yyyy", &t, "AM", "PM", Some(&names)), "Thu, 12 Nov 2026");
+        assert_eq!(format_pattern_named("dddd, MMMM dd", &t, "AM", "PM", Some(&names)), "Thursday, November 12");
+        assert_eq!(format_pattern_named("'ddd' MMM", &t, "AM", "PM", Some(&names)), "ddd Nov");
+    }
+
+    #[test]
+    fn system_locale_names_are_all_nonempty() {
+        let names = locale_names();
+        assert!(names.days_full.iter().all(|s| !s.is_empty()));
+        assert!(names.days_short.iter().all(|s| !s.is_empty()));
+        assert!(names.months_full.iter().all(|s| !s.is_empty()));
+        assert!(names.months_short.iter().all(|s| !s.is_empty()));
     }
 
     /// Read-only: the machine's own formats make two non-empty lines.

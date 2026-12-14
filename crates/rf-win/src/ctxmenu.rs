@@ -572,6 +572,56 @@ unsafe fn init_submenu(
     }
 }
 
+/// Verbs of the rows that are greyed out for a reason of their own (nothing to paste, read-only…), not because their state is
+/// still to come: a menu with only those greyed rows is not waited for.
+const PLAIN_GREY_VERBS: &[&str] = &["cut", "copy", "paste", "pastelink", "delete", "rename", "undelete", "link"];
+
+/// Whether a greyed-out leaf row may be one whose state is still to come (see `build_ex`).
+fn needs_state_wait(items: &[ShellItem]) -> bool {
+    items.iter().any(|i| {
+        if i.separator {
+            return false;
+        }
+        if i.children.is_empty() && i.deferred.is_none() {
+            i.id != 0 && !i.enabled && !PLAIN_GREY_VERBS.contains(&i.verb.to_ascii_lowercase().as_str())
+        } else {
+            needs_state_wait(&i.children)
+        }
+    })
+}
+
+/// Copies the `enabled` of the rows of `fresh` (same menu read again) onto `items`, by command id.
+fn apply_states(items: &mut [ShellItem], fresh: &[ShellItem]) {
+    for i in items.iter_mut() {
+        if i.id != 0 {
+            if let Some(f) = fresh.iter().find(|f| f.id == i.id) {
+                i.enabled = f.enabled;
+            }
+        }
+        if !i.children.is_empty() {
+            let kids: Vec<&ShellItem> = fresh.iter().filter(|f| f.label == i.label).flat_map(|f| f.children.iter()).collect();
+            let kids: Vec<ShellItem> = kids.into_iter().cloned().collect();
+            apply_states(&mut i.children, &kids);
+        }
+    }
+}
+
+/// Lets the messages of this thread run for `ms` milliseconds, so handlers that post their work here can finish it.
+fn pump_messages_for(ms: u64) {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn trim_separators(items: &mut Vec<ShellItem>) {
     while items.first().is_some_and(|c| c.separator) {
         items.remove(0);
@@ -581,19 +631,31 @@ fn trim_separators(items: &mut Vec<ShellItem>) {
     }
 }
 
+/// Flags for `IContextMenu::QueryContextMenu`.
+///
+/// `CMF_ASYNCVERBSTATE` is only passed on Windows 11: Explorer asks for it so Windows omits commands registered for Windows 11's
+/// new menu (e.g. Bandizip's "Bandizip >" over its own classic rows). On Windows 10 there is no new menu, so omitting the flag
+/// lets `DefContextMenu` compute `IExplorerCommand` states synchronously without putting items in greyed out first.
+fn query_flags(can_rename: bool, extended: bool, is_win11: bool) -> u32 {
+    let mut flags = CMF_NORMAL | CMF_EXPLORE;
+    if is_win11 {
+        flags |= CMF_ASYNCVERBSTATE;
+    }
+    if can_rename {
+        flags |= CMF_CANRENAME;
+    }
+    if extended {
+        flags |= CMF_EXTENDEDVERBS;
+    }
+    flags
+}
+
 fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
     let (cm, can_rename, site) = context_menu_for(owner, target)?;
     unsafe {
         let hmenu = CreatePopupMenu()?;
-        // CMF_ASYNCVERBSTATE as Explorer asks: without it, Windows also puts into the classic menu the commands a program registers
-        // for Windows 11's new menu (Bandizip's "Bandizip >" over its own classic rows), which the new menu's list already has
-        let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_ASYNCVERBSTATE;
-        if can_rename {
-            flags |= CMF_CANRENAME;
-        }
-        if extended {
-            flags |= CMF_EXTENDEDVERBS;
-        }
+        let is_win11 = crate::osver::is_win11();
+        let flags = query_flags(can_rename, extended, is_win11);
         if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
@@ -607,6 +669,22 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
         init_submenu(cm3.as_ref(), cm2.as_ref(), hmenu, 0);
         let mut deferred = Vec::new();
         let mut items = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, defer.then_some(&mut deferred));
+        // A command asked for with CMF_ASYNCVERBSTATE is put in greyed out and gets its real state a moment later, from the
+        // handler's own thread, on the live menu: File Explorer shows the menu long enough to see it, a menu read once does not.
+        // Notepad++'s "Edit with Notepad++" stayed grey this way on some PCs (issues 1713, 1793, 2599). Poll in short steps and
+        // return as soon as all greyed-out async items have updated.
+        if is_win11 && !items.is_empty() && needs_state_wait(&items) {
+            const STEP_MS: u64 = 25;
+            // (a row that never leaves grey holds the whole menu back this long)
+            const MAX_WAIT_MS: u64 = 300;
+            let mut waited = 0;
+            while waited < MAX_WAIT_MS && needs_state_wait(&items) {
+                pump_messages_for(STEP_MS);
+                waited += STEP_MS;
+                let fresh = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, None);
+                apply_states(&mut items, &fresh);
+            }
+        }
         let ext = open_with_ext(target);
         if let Some(ext) = &ext {
             unplate_app_icons(&mut items, ext);
@@ -1012,15 +1090,7 @@ fn run_menu(
 ) -> anyhow::Result<MenuOutcome> {
     unsafe {
         let hmenu = CreatePopupMenu()?;
-        // CMF_ASYNCVERBSTATE as Explorer asks: without it, Windows also puts into the classic menu the commands a program registers
-        // for Windows 11's new menu (Bandizip's "Bandizip >" over its own classic rows), which the new menu's list already has
-        let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_ASYNCVERBSTATE;
-        if can_rename {
-            flags |= CMF_CANRENAME;
-        }
-        if extended {
-            flags |= CMF_EXTENDEDVERBS;
-        }
+        let flags = query_flags(can_rename, extended, crate::osver::is_win11());
         if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
@@ -1183,6 +1253,37 @@ pub fn show_simple(owner: HWND, screen: (i32, i32), items: &[ExtraItem]) -> Opti
 
 #[cfg(test)]
 mod tests {
+
+    fn leaf(id: u32, verb: &str, enabled: bool) -> ShellItem {
+        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, separator: false, children: Vec::new(), deferred: None }
+    }
+
+    #[test]
+    fn query_flags_uses_async_verb_state_only_on_win11() {
+        let win10 = super::query_flags(false, false, false);
+        assert_eq!(win10 & super::CMF_ASYNCVERBSTATE, 0);
+        assert_ne!(win10 & super::CMF_EXPLORE, 0);
+
+        let win11 = super::query_flags(true, true, true);
+        assert_ne!(win11 & super::CMF_ASYNCVERBSTATE, 0);
+        assert_ne!(win11 & super::CMF_CANRENAME, 0);
+        assert_ne!(win11 & super::CMF_EXTENDEDVERBS, 0);
+    }
+
+    #[test]
+    fn state_wait_only_for_unexplained_grey_rows() {
+        assert!(!needs_state_wait(&[leaf(1, "open", true), leaf(2, "paste", false)]));
+        assert!(needs_state_wait(&[leaf(1, "open", true), leaf(2, "", false)]));
+    }
+
+    #[test]
+    fn fresh_states_are_applied_by_id() {
+        let mut items = vec![leaf(1, "", false), leaf(2, "open", true)];
+        assert!(needs_state_wait(&items));
+        apply_states(&mut items, &[leaf(1, "", true), leaf(2, "open", true)]);
+        assert!(items[0].enabled && items[1].enabled);
+        assert!(!needs_state_wait(&items));
+    }
     #[test]
     fn only_a_single_shortcut_is_looked_into_for_open_file_location() {
         assert!(super::is_shortcut(std::path::Path::new("C:/Users/a/Desktop/Tool.lnk")));

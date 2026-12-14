@@ -24,7 +24,7 @@ pub enum Refusal {
     RealBin,
 }
 
-/// The items themselves change (cut, rename, their properties): every one of them must be the user's own file.
+/// The items themselves change (cut, delete, rename, their properties): every one of them must be the user's own file.
 pub fn change_items(read_only: bool, origins: &[Origin]) -> Result<(), Refusal> {
     if read_only {
         return Err(Refusal::ReadOnly);
@@ -35,21 +35,19 @@ pub fn change_items(read_only: bool, origins: &[Origin]) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// Deleting or recycling items: the user's own files are allowed when writable; Public Desktop items
-/// are allowed when `public_deletable` is true (the user's Windows token already permits deleting them);
-/// virtual system items are never deleted.
-pub fn delete_items(read_only: bool, origins: &[Origin], public_deletable: bool) -> Result<(), Refusal> {
+/// Deleting items: the user's own files as [`change_items`] allows, and items of the Public Desktop too, which every account shares and
+/// only an administrator may delete: those go after a question of their own and Windows' administrator prompt
+/// (`rf_win::desktop::shared_delete`). Never a virtual item (This PC, the Recycle Bin), and never the Public Desktop from a scratch
+/// (test) desktop: the elevated delete takes items of the REAL Public Desktop only. `Ok(true)`: some of them are shared.
+pub fn delete_items(read_only: bool, scratch: bool, origins: &[Origin]) -> Result<bool, Refusal> {
     if read_only {
         return Err(Refusal::ReadOnly);
     }
-    for origin in origins {
-        match origin {
-            Origin::User => {}
-            Origin::Public if public_deletable => {}
-            Origin::Public | Origin::Virtual(_) => return Err(Refusal::NotYours),
-        }
+    let shared = origins.contains(&Origin::Public);
+    if origins.iter().any(|o| !matches!(o, Origin::User | Origin::Public)) || (shared && scratch) {
+        return Err(Refusal::NotYours);
     }
-    Ok(())
+    Ok(shared)
 }
 
 /// Emptying the Recycle Bin: not in the protected preview, and not from a scratch desktop either. A scratch desktop is a place to try
@@ -112,6 +110,17 @@ mod tests {
     use rf_core::desktop::virtuals::VirtualKind;
 
     const VIRT: Origin = Origin::Virtual(VirtualKind::ThisPc);
+
+    #[test]
+    fn shared_desktop_items_may_be_deleted_but_virtual_ones_never() {
+        assert_eq!(delete_items(false, false, &[Origin::User]), Ok(false));
+        assert_eq!(delete_items(false, false, &[Origin::Public]), Ok(true), "after a question and Windows' administrator prompt");
+        assert_eq!(delete_items(false, false, &[Origin::User, Origin::Public]), Ok(true));
+        assert_eq!(delete_items(false, false, &[Origin::Public, VIRT]), Err(Refusal::NotYours));
+        assert_eq!(delete_items(true, false, &[Origin::Public]), Err(Refusal::ReadOnly));
+        assert_eq!(delete_items(false, true, &[Origin::Public]), Err(Refusal::NotYours), "not the real Public Desktop from a scratch one");
+        assert_eq!(delete_items(false, true, &[Origin::User]), Ok(false));
+    }
 
     #[test]
     fn changing_items_needs_a_writable_desktop_and_the_users_own_files() {
@@ -183,16 +192,5 @@ mod tests {
         assert_eq!(open_plan(0, 8), OpenPlan { confirm: false, dirs_skipped: 0 });
         assert_eq!(open_plan(0, 12), OpenPlan { confirm: false, dirs_skipped: 4 });
         assert_eq!(open_plan(20, 30), OpenPlan { confirm: true, dirs_skipped: 22 });
-    }
-
-    #[test]
-    fn deleting_items_allows_permitted_public_desktop_but_never_virtual_or_readonly() {
-        assert_eq!(delete_items(false, &[Origin::User], false), Ok(()));
-        assert_eq!(delete_items(false, &[Origin::Public], false), Err(Refusal::NotYours));
-        assert_eq!(delete_items(false, &[Origin::User, Origin::Public], false), Err(Refusal::NotYours));
-        assert_eq!(delete_items(false, &[Origin::Public], true), Ok(()));
-        assert_eq!(delete_items(false, &[Origin::User, Origin::Public], true), Ok(()));
-        assert_eq!(delete_items(false, &[Origin::Public, VIRT], true), Err(Refusal::NotYours));
-        assert_eq!(delete_items(true, &[Origin::Public], true), Err(Refusal::ReadOnly));
     }
 }

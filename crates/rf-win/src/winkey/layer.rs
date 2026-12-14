@@ -19,14 +19,14 @@
 //!    sends no mask key.
 //! 7. Stood down (or switched off) in the middle of a chord: the chord is closed and the interface is told (`Lost`) so that it closes
 //!    the switcher; the releases of what was swallowed are still swallowed.
-//! 8. Win+E, Win+D, Win+., Win+V and Win+Shift+S (`Shared::combos_on`, only while no Explorer is the shell): the press of E, D, . or V, with a Windows key
+//! 8. Win+E, Win+D, Win+R, Win+I, Win+., Win+V and Win+Shift+S (`Shared::combos_on`, only while no Explorer is the shell): the press of E, D, . or V, with a Windows key
 //!    alone down before it (or of S, with Shift also down and nothing else), is swallowed and posted; its auto-repeats are swallowed; its release is swallowed because its press was (also after the
 //!    layer stood down); ONE mask key is sent for the hold, so that Windows' own Start does not open when the Windows key comes up
 //!    (the system never saw a key between the press and the release). The Windows key itself is still never swallowed.
 
 use std::sync::Arc;
 
-use super::machine::{VK_D, VK_E, VK_LWIN, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_V, WinMachine, WinOutcome};
+use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
 use super::mask::MaskSender;
 use super::queue::Posted;
 use super::service::KeyProbe;
@@ -60,7 +60,7 @@ pub struct KeyLayer {
     given_up: bool,
     held: Held,
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 15],
+    combo_down: [bool; 20],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
@@ -78,7 +78,7 @@ impl KeyLayer {
             seq: 0,
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
-            combo_down: [false; 15],
+            combo_down: [false; 20],
             combo_masked: false,
             probe: None,
         }
@@ -133,7 +133,7 @@ impl KeyLayer {
             let shell_combos = win_key && self.shared.combos_on();
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V)) &&
+            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE)) &&
                 self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                 self.win.forget_held();
                 self.held.lwin = false;
@@ -151,9 +151,10 @@ impl KeyLayer {
                     self.shared.post(Posted::StartTap);
                 }
                 WinOutcome::Combo(c)
-                    if shell_combos
+                    if (shell_combos && c != super::machine::Combo::Search)
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
-                        || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on()) =>
+                        || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
+                        || (c == super::machine::Combo::Search && win_key && self.shared.search_on()) =>
                 {
                     // one mask for the hold: the system will see the Windows key go down and up with nothing between
                     if !self.combo_masked {
@@ -263,10 +264,20 @@ fn combo_slot(vk: u32) -> Option<usize> {
         VK_S => Some(2),
         // (Win+1 .. Win+9)
         0x31..=0x39 => Some(3 + (vk - 0x31) as usize),
+        // (Win+0, issue 2701)
+        0x30 => Some(19),
         VK_OEM_PERIOD => Some(12),
         VK_V => Some(13),
         // (Win+R, issue 1075)
         VK_R => Some(14),
+        // (Win+Space: the next keyboard layout)
+        VK_SPACE => Some(15),
+        // (Win+I: Windows Settings, issue 2279)
+        VK_I => Some(16),
+        // (Win+X: the system tools menu)
+        VK_X => Some(17),
+        // (Win+Q, with Win+S: the dock's search)
+        super::machine::VK_Q => Some(18),
         _ => None,
     }
 }
@@ -933,12 +944,50 @@ mod tests {
         assert!(r.feed.push_raw(key_3, scan_3, 0, false), "and its release");
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::App(2))]);
+        // Win+0 is the tenth app (issue 2701)
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(0x30, 0x0B, 0, true), "the press of 0 is swallowed");
+        assert!(r.feed.push_raw(0x30, 0x0B, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::App(9))]);
         r.shared.set_digits(false);
         r.win_down(VK_LWIN);
         assert!(!r.feed.push_raw(key_3, scan_3, 0, true), "off: the press of 3 passes");
         r.feed.push_raw(key_3, scan_3, 0, false);
         r.win_up(VK_LWIN);
         assert!(r.posted().is_empty());
+    }
+
+    /// Win+S and Win+Q open the dock's search when Settings asks for it, beside Explorer too; otherwise they are Windows' search,
+    /// also while the other chords are ours (no Explorer).
+    #[test]
+    fn win_s_and_win_q_are_taken_only_while_the_search_is_on() {
+        use crate::winkey::machine::{Combo, VK_Q};
+        const SCAN_Q: u32 = 0x10;
+        let mut r = combo_rig(false);
+        for (key, scan) in [(KEY_S, SCAN_S), (VK_Q, SCAN_Q)] {
+            r.win_down(VK_LWIN);
+            assert!(!r.feed.push_raw(key, scan, 0, true), "off: {key:#x} passes");
+            r.feed.push_raw(key, scan, 0, false);
+            r.win_up(VK_LWIN);
+        }
+        assert!(r.posted().is_empty());
+        r.shared.set_search(true);
+        for (key, scan) in [(KEY_S, SCAN_S), (VK_Q, SCAN_Q)] {
+            r.win_down(VK_LWIN);
+            assert!(r.feed.push_raw(key, scan, 0, true), "on: the press of {key:#x} is swallowed");
+            assert!(r.feed.push_raw(key, scan, 0, false), "and its release");
+            r.win_up(VK_LWIN);
+        }
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Search), Posted::WinCombo(Combo::Search)]);
+        // Win+Shift+S stays the snip
+        r.win_down(VK_LWIN);
+        r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        r.feed.push_raw(KEY_S, SCAN_S, 0, false);
+        r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
     }
 
     #[test]
@@ -1009,9 +1058,10 @@ mod tests {
         assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, true));
         r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, false);
         r.win_up(VK_LWIN);
-        // (a key a program sent is not the user's key: it does not spoil the tap, so that hold ends as a tap, as the machine says)
-        assert_eq!(r.posted(), vec![Posted::StartTap]);
-        assert_eq!(r.mask.sent(), 1, "only that tap's mask");
+        // (a key a program sent while the Windows key is held makes the hold a chord, as it does for Windows' own Start: a hotkey
+        // daemon sends one in place of the key it took, issue 2308; it is still not answered as a chord of ours)
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 0);
     }
 
     #[test]
@@ -1227,6 +1277,55 @@ mod tests {
         assert!(!r.feed.push_raw(KEY_S, SCAN_S, LLKHF_INJECTED, false));
         assert_eq!(r.posted(), vec![]);
         assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn win_i_opens_windows_settings_only_with_no_explorer_as_the_shell() {
+        // (issue 2279: Explorer is the one that answers Win+I, so with no Explorer Settings never opened from the keyboard)
+        use crate::winkey::machine::{Combo, VK_I};
+        const SCAN_I: u32 = 0x17;
+        let mut r = combo_rig(false);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_I, SCAN_I, 0, true), "I press is swallowed");
+        assert!(r.feed.push_raw(VK_I, SCAN_I, 0, true), "I auto-repeat is swallowed");
+        assert!(r.feed.push_raw(VK_I, SCAN_I, 0, false), "I release follows its press");
+        assert!(!r.win_up(VK_LWIN), "the Windows key itself always passes");
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Settings)]);
+        assert_eq!(r.mask.sent(), 1);
+
+        // Beside Explorer: Win+I stays Explorer's
+        let mut beside = rig_with(true, false, false);
+        beside.shared.set_win_e(true);
+        beside.shared.set_digits(true);
+        beside.win_down(VK_LWIN);
+        assert!(!beside.feed.push_raw(VK_I, SCAN_I, 0, true));
+        assert!(!beside.feed.push_raw(VK_I, SCAN_I, 0, false));
+        beside.win_up(VK_LWIN);
+        assert_eq!(beside.posted(), vec![]);
+        assert_eq!(beside.mask.sent(), 0);
+    }
+
+    #[test]
+    fn win_x_opens_the_system_tools_menu_only_with_no_explorer_as_the_shell() {
+        // (Explorer is the one that answers Win+X, so with no Explorer the system tools menu never opened from the keyboard)
+        use crate::winkey::machine::{Combo, VK_X};
+        const SCAN_X: u32 = 0x2D;
+        let mut r = combo_rig(false);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_X, SCAN_X, 0, true), "X press is swallowed");
+        assert!(r.feed.push_raw(VK_X, SCAN_X, 0, false), "X release follows its press");
+        assert!(!r.win_up(VK_LWIN), "the Windows key itself always passes");
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::SystemMenu)]);
+        assert_eq!(r.mask.sent(), 1);
+
+        // Beside Explorer: Win+X stays Explorer's
+        let mut beside = rig_with(true, false, false);
+        beside.shared.set_win_e(true);
+        beside.win_down(VK_LWIN);
+        assert!(!beside.feed.push_raw(VK_X, SCAN_X, 0, true));
+        assert!(!beside.feed.push_raw(VK_X, SCAN_X, 0, false));
+        beside.win_up(VK_LWIN);
+        assert_eq!(beside.posted(), vec![]);
     }
 
     #[test]

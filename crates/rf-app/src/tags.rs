@@ -1,9 +1,6 @@
 //! Tags as a GPUI global, persisted to %APPDATA%\rustyfiles\tags.json.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
 
 use gpui_kit::*;
 use rf_core::tags::TagStore;
@@ -11,84 +8,24 @@ use rf_core::tags::TagStore;
 pub struct Tags(pub TagStore);
 impl Global for Tags {}
 
-/// Generation counter + single background writer so rapid edits never write an older snapshot
-/// over a newer one (issue #1633).
-static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
-static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
-
-fn save_tx() -> &'static mpsc::Sender<(u64, TagStore)> {
-    static TX: OnceLock<mpsc::Sender<(u64, TagStore)>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(u64, TagStore)>();
-        let _ = std::thread::Builder::new().name("rf-tags-save".into()).spawn(move || {
-            while let Ok((mut seq, mut snapshot)) = rx.recv() {
-                // Coalesce any queued newer snapshots so we only persist the latest state.
-                while let Ok((next_seq, next_snap)) = rx.try_recv() {
-                    if next_seq >= seq {
-                        seq = next_seq;
-                        snapshot = next_snap;
-                    }
-                }
-                if seq < SAVE_GEN.load(Ordering::Acquire) {
-                    continue;
-                }
-                if let Some(p) = path()
-                    && let Err(e) = snapshot.save(&p)
-                {
-                    log::warn!("tags save: {e}");
-                }
-            }
-        });
-        tx
-    })
-}
-
 fn path() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("tags.json"))
 }
 
 pub fn load() -> Tags {
-    let Some(p) = path() else {
-        return Tags(TagStore::default());
-    };
-    match TagStore::try_load(&p) {
-        Ok(store) => {
-            LOAD_FAILED.store(false, Ordering::Release);
-            Tags(store)
-        }
-        Err(e) => {
-            // Issue #1633: a transient read lock (e.g. antivirus or cloud sync) must not wipe
-            // `tags.json` on the next edit.
-            LOAD_FAILED.store(true, Ordering::Release);
-            log::warn!("tags load failed transiently ({e}); deferring saves until readable");
-            Tags(TagStore::default())
-        }
-    }
+    Tags(path().map(|p| TagStore::load(&p)).unwrap_or_default())
 }
 
 pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
-    // If startup hit a transient read lock, retry loading before applying the edit so we don't
-    // overwrite the user's existing tags with an empty store.
-    if LOAD_FAILED.load(Ordering::Acquire)
-        && let Some(p) = path()
-    {
-        match TagStore::try_load(&p) {
-            Ok(store) => {
-                LOAD_FAILED.store(false, Ordering::Release);
-                cx.update_global::<Tags, _>(|t, _| t.0 = store);
-            }
-            Err(e) => {
-                log::warn!("tags reload still blocked ({e}); skipping disk write to preserve existing file");
-                cx.update_global::<Tags, _>(|t, _| f(&mut t.0));
-                cx.refresh_windows();
-                return;
-            }
-        }
-    }
     cx.update_global::<Tags, _>(|t, _| f(&mut t.0));
     let snapshot = cx.global::<Tags>().0.clone();
-    let seq = SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = save_tx().send((seq, snapshot));
+    std::thread::spawn(move || {
+        if let Some(p) = path() {
+            if let Err(e) = snapshot.save(&p) {
+                log::warn!("tags save: {e}");
+            }
+        }
+    });
     cx.refresh_windows();
 }
 
@@ -108,6 +45,36 @@ pub fn forget_deleted(cx: &mut App, paths: Vec<PathBuf>) {
         }
     })
     .detach();
+}
+
+/// Tagged items that are gone from the disk leave the tags, once, a while after the file manager starts, off the interface thread.
+/// Issue 1722: items deleted outside rustyfiles, or before 1.2.0, stayed in the tags and Home kept counting them. Network paths are
+/// not looked at (a share that is away can hold a call for seconds), nor an item whose drive is not there at the moment (a drive that
+/// is only unplugged keeps its tags).
+pub fn prune_gone(cx: &mut App) {
+    let paths = cx.global::<Tags>().0.all_paths();
+    if paths.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
+        let gone: Vec<PathBuf> = cx.background_spawn(async move { paths.into_iter().filter(|p| is_gone(p)).collect() }).await;
+        if !gone.is_empty() {
+            log::info!("tags: {} tagged item(s) no longer on the disk were forgotten", gone.len());
+            let _ = cx.update(|cx| update(cx, |t| t.forget(&gone)));
+        }
+    })
+    .detach();
+}
+
+/// Gone for good: not there, on a local drive whose root is there.
+fn is_gone(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy();
+    if s.starts_with("\\\\") || s.starts_with("//") || rf_win::drives::is_network_path(p) {
+        return false;
+    }
+    let root: PathBuf = p.components().take(2).collect();
+    root.exists() && std::fs::symlink_metadata(p).is_err()
 }
 
 pub fn color(c: u32) -> Hsla {
@@ -252,5 +219,29 @@ mod tests {
         // a name no tag has: nothing with AND, no change with OR / NOT
         assert!(run("kırmızı and yok").is_empty());
         assert_eq!(run("kırmızı or yok"), vec![p("a"), p("b")]);
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::is_gone;
+
+    /// Issue 1722: a tagged item deleted from a drive that is there is gone; one that exists, one on a share, and one on a drive that
+    /// is not there now are kept.
+    #[test]
+    fn only_an_item_missing_from_a_present_drive_is_gone() {
+        let dir = std::env::temp_dir().join(format!("rf-tags-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("etiketli.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!is_gone(&file));
+        std::fs::remove_file(&file).unwrap();
+        assert!(is_gone(&file));
+        assert!(!is_gone(std::path::Path::new(r"\\server\share\yok.txt")));
+        let absent = ('D'..='Z').map(|l| format!("{l}:\\")).find(|r| !std::path::Path::new(r).exists());
+        if let Some(root) = absent {
+            assert!(!is_gone(&std::path::Path::new(&root).join("yok.txt")), "an unplugged drive keeps its tags");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

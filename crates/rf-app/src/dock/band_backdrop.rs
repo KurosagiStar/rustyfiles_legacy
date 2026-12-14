@@ -42,6 +42,8 @@ pub(super) struct MonInput {
     pub wanted: bool,
     /// A full-screen app is currently in front on this monitor (islands hide immediately, so the backdrop hides in lockstep).
     pub fullscreen: bool,
+    /// Auto hide has tucked this dock away. The bar hides with it at once and stands again when the dock comes up.
+    pub tucked: bool,
     /// Full monitor rectangle (device px) used for a one-shot full-screen check when starting a retract.
     pub monitor_rect: Rect,
     pub read_pending: bool,
@@ -57,6 +59,8 @@ pub(super) struct MonInput {
     pub middle_win: Option<Rect>,
     pub right_win: Option<Rect>,
     pub radius_px: f32,
+    /// The app theme's `(fill_rgb, border_rgb)` for a solid bar while the One bar follows the app's theme (None: the system's tones).
+    pub solid_theme: Option<(u32, u32)>,
     pub behind_hwnd: isize,
     pub middle_hwnd: isize,
 }
@@ -348,6 +352,8 @@ pub(super) fn refresh(cx: &mut App) {
     if !cx.has_global::<BackdropHost>() {
         return;
     }
+    // (the islands go opaque while the switch is on and a window is maximized: the bar's own glass would still look translucent)
+    super::host::sync_plain(cx);
     let inputs = host::backdrop_inputs(cx);
     let animations_on = crate::settings::animations();
     let now = Instant::now();
@@ -381,7 +387,7 @@ pub(super) fn refresh(cx: &mut App) {
                         }
                     };
 
-                    if inp.fullscreen {
+                    if inp.fullscreen || inp.tucked {
                         hide_immediately(entry, inp);
                         continue;
                     }
@@ -427,6 +433,7 @@ pub(super) fn refresh(cx: &mut App) {
                         hide_immediately(entry, inp);
                         continue;
                     }
+                    log::debug!("dock: backdrop of dock {}: wanted {} want {want} progress {:.2} behind {:#x}", inp.mon.0, inp.wanted, entry.progress, inp.behind_hwnd);
                     advance_mon(entry, Some(inp), want, animations_on, now, &mut tone_refresh);
                 }
             }
@@ -436,11 +443,16 @@ pub(super) fn refresh(cx: &mut App) {
         let mut handovers: Vec<(MonId, bool, bool, bool)> = Vec::new();
         let mut effects: Vec<(MonId, GlassEffects, GlassEffects, GlassEffects, [Option<bool>; 3])> = Vec::new();
         let mut need_anim = false;
+        // the New Year's snow along each bar that is fully out (snow_strip.rs)
+        let mut snow: Vec<super::snow_strip::Want> = Vec::new();
 
         for m in &h.mons {
             need_anim |= m.is_animating();
             let inp = m.last;
             let visible = m.is_active() && inp.behind_hwnd != 0;
+            if visible && m.progress >= 0.999 && !m.is_animating() {
+                snow.push(super::snow_strip::Want { mon: m.mon, band: inp.band, dark: inp.dark, behind: inp.behind_hwnd });
+            }
             if !visible {
                 effects.push((m.mon, GlassEffects::default(), GlassEffects::default(), GlassEffects::default(), [None; 3]));
                 handovers.push((m.mon, false, false, false));
@@ -496,6 +508,7 @@ pub(super) fn refresh(cx: &mut App) {
                         radius_px,
                         rim_edges,
                         alpha: 1.0,
+                        solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
                     });
                 }
@@ -538,6 +551,7 @@ pub(super) fn refresh(cx: &mut App) {
                         radius_px,
                         rim_edges: [0.0; 4],
                         alpha,
+                        solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
                     });
                 }
@@ -559,6 +573,7 @@ pub(super) fn refresh(cx: &mut App) {
                         radius_px,
                         rim_edges: [0.0; 4],
                         alpha,
+                        solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
                     });
                 }
@@ -569,13 +584,15 @@ pub(super) fn refresh(cx: &mut App) {
         }
 
         let finished_stopping = h.stopping && !need_anim;
-        Some((specs, handovers, effects, need_anim, finished_stopping, tone_refresh))
+        Some((specs, handovers, effects, need_anim, finished_stopping, tone_refresh, snow))
     };
 
-    let Some((specs, handovers, effects, need_anim, finished_stopping, tone_refresh)) = step else {
+    let Some((specs, handovers, effects, need_anim, finished_stopping, tone_refresh, snow)) = step else {
+        super::snow_strip::stop(cx);
         stop_live(cx);
         return;
     };
+    super::snow_strip::sync(snow, cx);
 
     if finished_stopping {
         stop_live(cx);
@@ -727,6 +744,7 @@ fn sync_animator(wanted: bool, cx: &mut App) {
 }
 
 pub(super) fn stop(cx: &mut App) {
+    super::snow_strip::stop(cx);
     let was_on = ON.swap(false, Ordering::Relaxed) || cx.has_global::<BackdropHost>();
     VSYNC_ON.store(false, Ordering::Release);
     if !was_on {
@@ -759,6 +777,7 @@ mod tests {
             mon: MonId::HOME,
             wanted,
             fullscreen,
+            tucked: false,
             monitor_rect: Rect::new(0, 0, 2560, 1440),
             read_pending: false,
             style,
@@ -773,6 +792,7 @@ mod tests {
             middle_win: Some(Rect::new(900, 1388, 1660, 1436)),
             right_win: None,
             radius_px: 14.0,
+            solid_theme: None,
             behind_hwnd: 100,
             middle_hwnd: 200,
         }

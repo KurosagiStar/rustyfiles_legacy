@@ -132,6 +132,20 @@ fn is_run_dialog_path(path: &Path) -> bool {
 /// which other programs rewrite: 360 Total Security points it at its own program and renames its `DelegateExecute`, after which the
 /// chooser never appeared from rustyfiles while it still did from Explorer (issue 1147, found by the reporter).
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
+    // click does (issue 2488).
+    if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
+        std::process::Command::new("rundll32.exe")
+            .arg("printui.dll,PrintUIEntry")
+            .arg("/in")
+            .arg(format!("/n{}", path.display()))
+            .spawn()?;
+        return Ok(());
+    }
+    // Windows Settings is kept suspended until the shell resumes it, which no Explorer does (issue 2279)
+    if let Some(family) = path.to_str().and_then(crate::plm::family_of_link) {
+        crate::plm::after_launch(family);
+    }
     // Issue 1075: `shell:::{2559a1f3-...}` (Start button menu's Run row) and `Run.lnk` both hand off to Explorer's taskbar and
     // silently do nothing when Explorer is not the shell; open RunFileDlg directly instead.
     if !crate::shell_switch::explorer_is_shell() && is_run_dialog_path(path) {
@@ -236,12 +250,15 @@ fn has_class(ext: &str) -> bool {
 /// Through `SHOpenWithDialog`, not the `openas` verb: types such as `.cmd`, `.bat` and `.exe` have no `openas` verb, and asking for
 /// it failed without a word (issue 207: "When I do a right click on a .cmd file and select open with, nothing appear"). The verb is
 /// still tried when the chooser cannot be shown at all. Cancelling the chooser is not an error.
+///
+/// OAIF_REGISTER_EXT matches the Properties chooser. Without it the right click chooser hid the Always choice on Windows 10
+/// (issue 2528).
 pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
-    use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+    use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
     ensure_com();
     let file = wide(path);
-    let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+    let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
     // SAFETY: info and the path buffer outlive the modal call
     match unsafe { SHOpenWithDialog(None, &info) } {
         Ok(()) => Ok(()),
@@ -292,6 +309,8 @@ fn terminal_dir_args(program: &str, dir: &str, wt_ps: bool) -> Vec<String> {
         "wt.exe" | "windowsterminal.exe" => wt_start_args(dir, wt_ps),
         "wezterm.exe" | "wezterm-gui.exe" => vec!["start".into(), "--cwd".into(), dir.into()],
         "alacritty.exe" => vec!["--working-directory".into(), dir.into()],
+        // Rex ignores the folder it is started in and takes it as its argument (issue 2056)
+        "rexapp.exe" => vec![dir.into()],
         "powershell.exe" => ps_start_args(dir),
         "pwsh.exe" => vec!["-NoExit".into()],
         _ => Vec::new(),
@@ -896,6 +915,7 @@ mod terminal_tests {
         assert_eq!(terminal_dir_args("cmder.exe", r"C:\work", false), ["/START", r"C:\work"]);
         assert_eq!(terminal_dir_args("conemu64.exe", r"C:\work", false), ["-Dir", r"C:\work"]);
         assert_eq!(terminal_dir_args("wt.exe", r"C:\work", false), ["-d", r"C:\work"]);
+        assert_eq!(terminal_dir_args("rexapp.exe", r"C:\work", false), [r"C:\work"]);
         assert!(terminal_dir_args("cmd.exe", r"C:\work", false).is_empty());
     }
 

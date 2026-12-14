@@ -66,6 +66,8 @@ gpui_kit::actions!(
         DownloadFromLink,
         ShowContextMenu,
         CopyPath,
+        CopyName,
+        CopyNameWithoutExtension,
         OpenWith,
         SelectLeft,
         SelectRight,
@@ -86,6 +88,7 @@ gpui_kit::actions!(
         ToggleCommandPalette,
         SearchFolderHistory,
         SearchTabs,
+        QuickJump,
         GoSettings,
         GoRecycleBin,
         ViewColumns,
@@ -107,6 +110,7 @@ gpui_kit::actions!(
         ToggleFullscreen,
         ToggleAlwaysOnTop,
         ToggleCompactOverlay,
+        ToggleSingleClick,
         GoToFolderAlias,
         RotateRight,
         RotateLeft,
@@ -312,6 +316,12 @@ fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", FocusPrevPane, Some(TREE_CTX)),
     ]);
     bind_defaults(cx, [KeyBinding::new("tab", DialogNext, Some(DIALOG_CTX)), KeyBinding::new("shift-tab", DialogPrev, Some(DIALOG_CTX))]);
+    // Issue 2037: the library binds Ctrl+C and Ctrl+V in text boxes but not the old Windows chords, so those fell through
+    // to the file list and copied or pasted files while the address bar, rename box or search box had the keyboard.
+    bind_defaults(cx, [
+        KeyBinding::new("ctrl-insert", gpui_kit::base::input::Copy, Some("Input")),
+        KeyBinding::new("shift-insert", gpui_kit::base::input::Paste, Some("Input")),
+    ]);
     bind_defaults(cx, [
         KeyBinding::new("alt-left", GoBack, None),
         KeyBinding::new("alt-right", GoForward, None),
@@ -388,6 +398,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("f1", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-p", SearchFolderHistory, None),
         KeyBinding::new("ctrl-shift-a", SearchTabs, None),
+        KeyBinding::new("ctrl-g", QuickJump, None),
         KeyBinding::new("ctrl-,", GoSettings, None),
         KeyBinding::new("ctrl-t", NewTab, None),
         KeyBinding::new("ctrl-n", NewWindow, None),
