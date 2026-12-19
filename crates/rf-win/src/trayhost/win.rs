@@ -154,6 +154,22 @@ impl MsgSender for Win32Sender {
         }
     }
 
+    fn send_without_waiting(&self, target: isize, raw: Raw) -> Outcome {
+        let h = hwnd_of(target);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return Outcome::TargetGone;
+            }
+            // A time limit of 0: the message is queued with its data copied and nothing is waited for; no answer is read.
+            let _ = SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None);
+            if IsWindow(Some(h)).as_bool() {
+                Outcome::Posted
+            } else {
+                Outcome::TargetGone
+            }
+        }
+    }
+
     fn post(&self, target: isize, raw: Raw) -> bool {
         unsafe { PostMessageW(Some(hwnd_of(target)), raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)) }.is_ok()
     }
@@ -503,7 +519,30 @@ impl TrayWindow for Win32Window {
     }
 
     fn mirror(&mut self, explorer_tray: Option<isize>) {
-        let (Some(me), Some(t)) = (self.hwnd, explorer_tray) else { return };
+        let Some(me) = self.hwnd else { return };
+        let Some(t) = explorer_tray else {
+            // No Explorer (rustyfiles as the Windows shell): there is no taskbar to copy the facts from, and the one programs need
+            // most was never set at all: `TaskbandHWND`, the window their taskbar calls go to. So no badge ever reached the dock
+            // in shell mode (reported on the rustyfiles Discord for Discord and Teams; measured on Windows 11 26300 as the shell
+            // with the setting on: our `Shell_TrayWnd` had no such property). Our own taskband window is named while the dock
+            // wants the badges, and nothing is named otherwise, as before.
+            EXPLORER_BAND.with(|e| e.set(0));
+            let mut name = TASKBAND_W.to_vec();
+            name.push(0);
+            let value = crate::dock::badges::taskband(crate::dock::badges::enabled(), self.band.map_or(0, |b| b.0 as isize), 0);
+            unsafe {
+                let now = GetPropW(me, PCWSTR(name.as_ptr())).0 as isize;
+                if value == 0 {
+                    if now != 0 {
+                        let _ = RemovePropW(me, PCWSTR(name.as_ptr()));
+                        self.props.retain(|p| *p != name);
+                    }
+                } else if now != value && SetPropW(me, PCWSTR(name.as_ptr()), Some(HANDLE(value as *mut c_void))).is_ok() && !self.props.contains(&name) {
+                    self.props.push(name);
+                }
+            }
+            return;
+        };
         let ex = hwnd_of(t);
         unsafe {
             let mut r = RECT::default();

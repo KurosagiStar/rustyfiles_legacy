@@ -140,10 +140,10 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(w), px(h)), cx))),
         display_id: display,
         window_min_size: Some(size(px(MIN_SIZE[0]), px(MIN_SIZE[1]))),
-        window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+        window_background: crate::theme::properties_material(),
         ..TitleBar::window_options()
     };
-    match gpui_kit::open_window(options, cx, move |window, cx| {
+    match crate::look::window::open_root_window_now(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
@@ -355,6 +355,28 @@ fn attrs_from(v: [Option<bool>; 7]) -> Attrs {
     }
 }
 
+/// What the Shortcut tab's "Run as administrator" box shows (issue 3880): Windows starts a shortcut elevated from the
+/// shortcut's own flag (`SLDF_RUNAS_USER`, what Explorer's Advanced dialog sets) or from the target program's
+/// compatibility setting (`RUNASADMIN`, the Compatibility tab's box). It is on when either of the two RustyFiles writes
+/// asks for it, partly on (None) when only the all-users setting, which RustyFiles only reads, does.
+fn admin_box(link: bool, compat: bool, all_users: bool) -> Option<bool> {
+    if link || compat {
+        Some(true)
+    } else if all_users {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// A click on that box returns the new (shortcut flag, the target program's per-user compatibility setting) (issue
+/// 3880): turning it off clears both places that start the shortcut elevated; turning it on sets the shortcut's own
+/// flag only, never the program's compatibility setting, which would reach every shortcut of that program (and the
+/// admin helper refuses to turn it on through the pipe).
+fn admin_click(link: bool, compat: bool) -> (bool, bool) {
+    if link || compat { (false, false) } else { (true, false) }
+}
+
 /// What a single item's background load brings.
 #[derive(Default)]
 struct Loaded {
@@ -373,7 +395,7 @@ struct Loaded {
     /// The program the Compatibility tab is about (the file, or the shortcut's target).
     compat_exe: Option<PathBuf>,
     compat: Compat,
-    compat_all_users: bool,
+    compat_all_users: Compat,
     folder_icon: Option<(String, i32)>,
     /// Title, tags and the like, when the file's type lets them be written.
     desc: Option<rf_win::props::Editable>,
@@ -433,7 +455,7 @@ pub struct PropsView {
     compat_exe: Option<PathBuf>,
     compat: Compat,
     compat_loaded: Compat,
-    compat_all_users: bool,
+    compat_all_users: Compat,
     folder_icon: Option<(String, i32)>,
     folder_icon_loaded: Option<(String, i32)>,
     hash: Option<Entity<crate::hash_panel::HashPanel>>,
@@ -444,6 +466,10 @@ pub struct PropsView {
     /// The page asked for at the opening (see `open_hashes`): shown as soon as the item is read and the page is there.
     start_page: Option<Page>,
     frame_dark: Option<bool>,
+    /// Whether the window was made see-through (Linux Acrylic, `theme::properties_acrylic`), to change it when the setting changes.
+    acrylic_seen: bool,
+    /// The window's HyperGlass when the backdrop setting is Glass (it opens on Mica and turns see-through once the engine runs).
+    glass: crate::glass_watch::WindowGlass,
     cancel: Arc<AtomicBool>,
     focus: FocusHandle,
 }
@@ -554,13 +580,15 @@ impl PropsView {
             compat_exe: None,
             compat: Compat::default(),
             compat_loaded: Compat::default(),
-            compat_all_users: false,
+            compat_all_users: Compat::default(),
             folder_icon: None,
             folder_icon_loaded: None,
             hash: None,
             error: None,
             busy: false,
             frame_dark: None,
+            acrylic_seen: crate::theme::properties_acrylic(),
+            glass: Default::default(),
             cancel: Default::default(),
             focus: cx.focus_handle(),
             locked: Lock::Open,
@@ -580,7 +608,7 @@ impl PropsView {
         let cancel = self.cancel.clone();
         if let Some(path) = self.single().map(Path::to_path_buf) {
             let p = path.clone();
-            let task = cx.background_spawn(async move { load_one(&p) });
+            let task = cx.background_spawn(async move { rf_win::fileinfo::keeping_access_time(&p, || load_one(&p)) });
             cx.spawn_in(window, async move |this, cx| {
                 let l = task.await;
                 let _ = this.update_in(cx, |v, window, cx| {
@@ -684,7 +712,7 @@ impl PropsView {
                         if cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        let Ok(info) = rf_win::fileinfo::info(p) else { continue };
+                        let Ok(info) = rf_win::fileinfo::info_for_totals(p) else { continue };
                         merge_attrs(&mut acc, info.attrs, i == 0);
                         if info.is_dir {
                             t.sel_dirs += 1;
@@ -760,7 +788,7 @@ impl PropsView {
             })
             .detach();
         } else {
-            let task = cx.background_spawn(async move { rf_win::props::media_props(&path) });
+            let task = cx.background_spawn(async move { rf_win::fileinfo::keeping_access_time(&path, || rf_win::props::media_props(&path)) });
             cx.spawn(async move |this, cx| {
                 let r = task.await;
                 let _ = this.update(cx, |v, cx| {
@@ -1099,7 +1127,10 @@ impl PropsView {
         let owner = Self::hwnd(window);
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |_| {
+            #[cfg(windows)]
             let _ = rf_win::shell::open_with_dialog(windows::Win32::Foundation::HWND(owner as *mut _), &p);
+            #[cfg(not(windows))]
+            let _ = rf_win::shell::open_with_dialog(owner, &p);
             let _ = tx.send(rf_win::fileinfo::opens_with(&p));
         });
         cx.spawn(async move |this, cx| {
@@ -1120,7 +1151,11 @@ impl PropsView {
         let owner = Self::hwnd(window);
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |_| {
-            let _ = tx.send(rf_win::folder_custom::pick_icon(windows::Win32::Foundation::HWND(owner as *mut _), &start.0, start.1));
+            #[cfg(windows)]
+            let res = rf_win::folder_custom::pick_icon(windows::Win32::Foundation::HWND(owner as *mut _), &start.0, start.1);
+            #[cfg(not(windows))]
+            let res = rf_win::folder_custom::pick_icon(owner, &start.0, start.1);
+            let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Some((file, index))) = rx.await {
@@ -1505,7 +1540,11 @@ impl PropsView {
                 })
                 .collect()
         });
-        let admin = d.run_as_admin;
+        // one box for the two settings that start a shortcut elevated (issue 3880): the shortcut's own flag and the
+        // target program's per-user compatibility setting; the all-users setting is only read
+        let link_admin = d.run_as_admin;
+        let compat_admin = self.compat.run_as_admin;
+        let admin_on = admin_box(link_admin, compat_admin, self.compat_all_users.run_as_admin);
         let icon_start = if d.icon.is_empty() { (d.target.clone(), 0) } else { (d.icon.clone(), d.icon_index) };
         let icon_text = if d.icon.is_empty() { t!("Hedefin simgesi").to_string() } else { format!("{}, {}", file_name(Path::new(&d.icon)), d.icon_index) };
         let hotkey_row = {
@@ -1516,6 +1555,36 @@ impl PropsView {
                 crate::hotkey_field::arm(&focus, std::rc::Rc::new(move |dec, _, cx| { let _ = me.update(cx, |v, cx| v.hotkey_decided(dec, cx)); }), window, cx);
             })
         };
+        let mut link_card: Vec<AnyElement> = vec![
+            field(t!("Hedef"), &inp.target),
+            field(t!("Bağımsız değişkenler"), &inp.args),
+            field(t!("Başlangıç yeri"), &inp.dir),
+            field(t!("Yorum"), &inp.comment),
+            hotkey_row,
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .py(px(6.))
+                .text_sm()
+                .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Çalıştır")))
+                .child(div().flex_1().min_w_0().child(run_box))
+                .into_any_element(),
+            check_row(p, "lnk-admin", t!("Yönetici olarak çalıştır"), admin_on, cx.listener(move |v, _, _, cx| {
+                if admin_on.is_some() {
+                    let (link, compat) = admin_click(link_admin, compat_admin);
+                    if let Some(d) = &mut v.link {
+                        d.run_as_admin = link;
+                    }
+                    v.compat.run_as_admin = compat;
+                    cx.notify();
+                }
+            })),
+        ];
+        if admin_on.is_none() {
+            // the all-users compatibility setting still runs it as administrator; RustyFiles writes this user's settings only
+            link_card.push(note(p, t!("Bu program tüm kullanıcılar için yönetici olarak çalıştırılıyor; Windows özelliklerinden kapatabilirsiniz.")));
+        }
         let t2 = target.clone();
         vec![
             card(
@@ -1525,31 +1594,7 @@ impl PropsView {
                     row(p, t!("Hedef konumu"), if target_dir.is_empty() { "—".into() } else { target_dir }),
                 ],
             ),
-            card(
-                p,
-                vec![
-                    field(t!("Hedef"), &inp.target),
-                    field(t!("Bağımsız değişkenler"), &inp.args),
-                    field(t!("Başlangıç yeri"), &inp.dir),
-                    field(t!("Yorum"), &inp.comment),
-                    hotkey_row,
-                    h_flex()
-                        .w_full()
-                        .gap_3()
-                        .items_center()
-                        .py(px(6.))
-                        .text_sm()
-                        .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Çalıştır")))
-                        .child(div().flex_1().min_w_0().child(run_box))
-                        .into_any_element(),
-                    check_row(p, "lnk-admin", t!("Yönetici olarak çalıştır"), Some(admin), cx.listener(move |v, _, _, cx| {
-                        if let Some(d) = &mut v.link {
-                            d.run_as_admin = !admin;
-                        }
-                        cx.notify();
-                    })),
-                ],
-            ),
+            card(p, link_card),
             card(
                 p,
                 vec![
@@ -1663,7 +1708,7 @@ impl PropsView {
         ));
         out.push(note(
             p,
-            if self.compat_all_users {
+            if self.compat_all_users != Compat::default() {
                 t!("Ayarlar yalnızca sizin hesabınız için kaydedilir. Bu program için tüm kullanıcılara ait ayarlar da var; onları Windows özelliklerinden değiştirebilirsiniz.")
             } else {
                 t!("Ayarlar yalnızca sizin hesabınız için kaydedilir.")
@@ -2031,7 +2076,7 @@ fn load_one(p: &Path) -> Loaded {
         l.compat_exe = exe.filter(|e| ext_of(e) == "exe");
         if let Some(e) = &l.compat_exe {
             l.compat = rf_win::compat::read(e);
-            l.compat_all_users = rf_win::compat::read_all_users(e) != Compat::default();
+            l.compat_all_users = rf_win::compat::read_all_users(e);
         }
     }
     l.info = Some(info);
@@ -2100,9 +2145,12 @@ fn walk(dir: &Path, cancel: &AtomicBool) -> Vec<PathBuf> {
             let p = e.path();
             if ft.is_dir() {
                 // a junction is a directory with a reparse point
-                use std::os::windows::fs::MetadataExt;
-                if e.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
-                    continue;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if e.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
+                        continue;
+                    }
                 }
                 stack.push(p.clone());
             }
@@ -2298,6 +2346,13 @@ impl Render for PropsView {
                 rf_win::window::set_dark_mode(h, p.dark);
             }
         }
+        let acrylic = crate::theme::properties_acrylic();
+        if self.acrylic_seen != acrylic {
+            self.acrylic_seen = acrylic;
+            window.set_background_appearance(crate::theme::properties_material());
+        }
+        // (follows the setting both ways: glass when it is Glass, its Mica back when it is not or the engine gives up)
+        self.glass.sync(crate::theme::window_glass(), p.dark, crate::theme::properties_material(), window, cx, |v: &mut PropsView| &mut v.glass);
         let title = match (self.single(), &self.drive) {
             (_, Some(d)) => format!("{} — {}", crate::places::drive_name(d), t!("Özellikler")),
             (Some(path), None) => format!("{} — {}", file_name(path), t!("Özellikler")),
@@ -2310,7 +2365,12 @@ impl Render for PropsView {
             (_, Some(_)) => Icon::new(L::HardDrive).size(px(40.)).text_color(p.text_secondary).into_any_element(),
             (Some(e), None) => {
                 let dir = self.paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
-                match self.images.update(cx, |c, cx| c.thumbnail(&dir, &e, 96, cx)) {
+                let pic = if e.is_dir() {
+                    self.images.update(cx, |c, cx| c.icon_sized(&dir, &e, 96, cx))
+                } else {
+                    self.images.update(cx, |c, cx| c.thumbnail(&dir, &e, 96, cx))
+                };
+                match pic {
                     Some(im) => img(im).size(px(48.)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => {
                         let cat = crate::icons::category(&e);
@@ -2489,8 +2549,8 @@ impl Render for PropsView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ARCHIVE, AtomicBool, Lock, NOT_INDEXED, Path, READONLY, attrs_from, breakable, is_pe, is_root, merge_attrs, signable, title_bar_content_width,
-        unbreakable, walk,
+        ARCHIVE, AtomicBool, Lock, NOT_INDEXED, Path, READONLY, admin_box, admin_click, attrs_from, breakable, is_pe, is_root, merge_attrs, signable,
+        title_bar_content_width, unbreakable, walk,
     };
 
     #[test]
@@ -2513,6 +2573,22 @@ mod tests {
         assert!(!Lock::Shared.allows(false, true));
         assert!(!Lock::ReadOnly.allows(true, false));
         assert!(Lock::Open.allows(true, true));
+    }
+
+    #[test]
+    fn the_admin_box_shows_every_setting_that_starts_a_shortcut_elevated() {
+        // issue 3880: the shortcut's own flag and the target program's compatibility setting both start it as administrator
+        assert_eq!(admin_box(false, false, false), Some(false));
+        assert_eq!(admin_box(true, false, false), Some(true));
+        assert_eq!(admin_box(false, true, false), Some(true));
+        assert_eq!(admin_box(true, true, false), Some(true));
+        assert_eq!(admin_box(false, false, true), None, "only the all-users setting, which RustyFiles reads and does not write");
+        assert_eq!(admin_box(false, true, true), Some(true));
+        // unticking it clears both places that start the shortcut elevated; ticking it sets the shortcut's own flag only
+        assert_eq!(admin_click(true, false), (false, false));
+        assert_eq!(admin_click(false, true), (false, false));
+        assert_eq!(admin_click(true, true), (false, false));
+        assert_eq!(admin_click(false, false), (true, false));
     }
 
     #[test]

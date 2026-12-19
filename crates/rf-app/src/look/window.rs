@@ -467,7 +467,9 @@ impl LookWindow {
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
         self.other = None;
-        self.reload_viewer(true, window, cx);
+        // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
+        // file, so the full screen the user had shrank to the size of the next picture.
+        self.reload_viewer(false, window, cx);
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
@@ -554,10 +556,14 @@ impl LookWindow {
 
     fn drag_out(&self) {
         let items = vec![self.path.clone()];
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        unsafe {
+        #[cfg(windows)]
+        let ui_thread = unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
+            tid
+        };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
         rf_win::sta::run_drag(move |owner| {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("look drag: {e:#}");
@@ -592,7 +598,7 @@ impl LookWindow {
     }
 
     /// `width`: the window's width (logical px), which the bar's own content must stay within.
-    fn render_bar(&mut self, p: &Palette, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bar(&mut self, p: &Palette, width: f32, maximized: bool, controls: bool, cx: &mut Context<Self>) -> AnyElement {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let run_tip: SharedString = if self.is_executable() { t!("Çalıştır").into() } else { t!("Aç").into() };
         let overlay = self.overlay_titlebar;
@@ -641,12 +647,7 @@ impl LookWindow {
                 v.more_open = !v.more_open;
                 cx.notify();
             })));
-        TitleBar::new()
-            .h(theme::TITLEBAR_H)
-            .bg(if overlay { hsla(0., 0., 0., 0.55) } else { p.titlebar_bg })
-            .border_color(gpui_kit::transparent_black())
-            .when(overlay, |b| b.text_color(white()))
-            .child(
+        let content =
                 h_flex()
                     .id("look-bar")
                     .flex_1()
@@ -670,8 +671,45 @@ impl LookWindow {
                             .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(px(14.)).flex_shrink_0()))
                             .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
                     )
-                    .child(buttons.flex_shrink_0()),
-            )
+                    .child(buttons.flex_shrink_0());
+        if overlay {
+            // The toolkit bar draws its window controls in the theme foreground. On this dark overlay that colour is
+            // near black in a light theme and the controls vanish (issue 2535). The overlay bar is drawn here instead
+            // with white controls. The content row stays the drag area and each control keeps its caption area.
+            return div()
+                .id("look-overlay-bar")
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(theme::TITLEBAR_H)
+                .pl(px(12.))
+                .bg(hsla(0., 0., 0., 0.55))
+                .text_color(white())
+                .child(
+                    content
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .when(cfg!(target_os = "linux"), |d| d.on_click(|ev, window, _| if ev.click_count() >= 2 { window.zoom_window() }))
+                        .when(cfg!(target_os = "macos"), |d| d.on_click(|ev, window, _| if ev.click_count() >= 2 { window.titlebar_double_click() })),
+                )
+                .when(controls, |d| {
+                    d.child(overlay_control("look-minimize", L::WindowMinimize, WindowControlArea::Min, false))
+                        .child(overlay_control(
+                            "look-maximize",
+                            if maximized { L::WindowRestore } else { L::WindowMaximize },
+                            WindowControlArea::Max,
+                            false,
+                        ))
+                        .child(overlay_control("look-close", L::WindowClose, WindowControlArea::Close, true))
+                })
+                .into_any_element();
+        }
+        TitleBar::new()
+            .h(theme::TITLEBAR_H)
+            .bg(p.titlebar_bg)
+            .border_color(gpui_kit::transparent_black())
+            .child(content)
+            .into_any_element()
     }
 
     fn render_more(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -749,6 +787,38 @@ impl LookWindow {
     }
 }
 
+/// One window control on the dark overlay bar: white like the title beside it (issue 2535). Windows acts on the
+/// caption area itself. Elsewhere the click does the same work the toolkit bar does.
+fn overlay_control(id: &'static str, icon: L, area: WindowControlArea, close: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .w(px(34.))
+        .h_full()
+        .flex_shrink_0()
+        .justify_center()
+        .items_center()
+        .text_color(white())
+        .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(hsla(0., 0., 1., 0.14)) })
+        .window_control_area(area)
+        .when(cfg!(target_os = "linux"), |d| {
+            d.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => window.remove_window(),
+                    WindowControlArea::Drag => {}
+                }
+            })
+        })
+        .child(Icon::new(icon).size(px(15.)))
+}
+
 /// Files shown closer together than this are a walk through the folder: the fade is not started again for each (see `fade_gen`).
 const STEPPING: Duration = Duration::from_millis(600);
 
@@ -775,7 +845,12 @@ impl Render for LookWindow {
             content
         };
         let width = f32::from(window.viewport_size().width);
-        let bar = show_bar.then(|| self.render_bar(&p, width, cx).into_any_element());
+        let maximized = window.is_maximized();
+        // the same windows the toolkit bar draws controls for: not macOS with its traffic lights and not a Linux
+        // window whose frame the window manager already draws
+        let controls = !cfg!(target_os = "macos")
+            && (!cfg!(target_os = "linux") || matches!(window.window_decorations(), Decorations::Client { .. }));
+        let bar = show_bar.then(|| self.render_bar(&p, width, maximized, controls, cx));
         let more = self.more_open.then(|| self.render_more(&p, cx).into_any_element());
         div()
             .id("look-root")
@@ -907,4 +982,26 @@ mod tests {
         // klasörde başka bir dosya değişti
         assert!(!should_reload(true, true, true, false));
     }
+}
+
+/// `gpui_kit::open_window` the way it was before kit 1.0, for the windows the program needs at once (the window exists when this
+/// returns). Kit 1.0 opens windows through a task that resolves a tick later; callers that use the handle in the same breath (they
+/// set the window up, or return it) are not written for that yet. They go through `App::open_window_sync`, which rf-gpui makes public.
+pub(crate) fn open_root_window_now<V: gpui_kit::Render>(
+    options: gpui_kit::WindowOptions,
+    cx: &mut gpui_kit::App,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V> + 'static,
+) -> anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>)> {
+    use gpui_kit::AppContext as _;
+    let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let window = cx.open_window_sync(options, {
+        let built = built.clone();
+        move |window, cx| {
+            let view = build(window, cx);
+            *built.borrow_mut() = Some(view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        }
+    })?;
+    let view = built.borrow_mut().take().expect("open_window ran its build closure");
+    Ok((window.into(), view))
 }

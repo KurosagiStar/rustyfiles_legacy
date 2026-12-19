@@ -300,6 +300,15 @@ pub fn hand_foreground(owner: isize) -> (isize, bool) {
     }
 }
 
+pub fn reveal_workspace(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOW, ShowWindowAsync};
+    let window = HWND(hwnd as *mut _);
+    if hwnd != 0 && !unsafe { IsWindowVisible(window) }.as_bool() {
+        unsafe { let _ = ShowWindowAsync(window, SW_SHOW); }
+    }
+}
+
 /// Brings `hwnd` to the front and gives it the keyboard (the caller was allowed to by the app
 /// in front, see AllowSetForegroundWindow).
 ///
@@ -554,4 +563,13 @@ pub fn root_window_at_screen_excluding(x: i32, y: i32, skip: isize) -> isize {
         }
     }
     0
+}
+
+/// Takes a window off the screen at once; it stays alive. For a window that is closing: what is still done before it is destroyed
+/// must not leave it standing there as if the click had not been taken (issue 3699, see `Workspace`'s should-close callback).
+pub fn hide(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+    }
 }

@@ -410,8 +410,8 @@ pub fn clear_async(dir: Option<PathBuf>) {
 
 /// A request's place in the cache, or `None` when it is not for the cache (off, an icon, too big, something that is neither a
 /// file nor a folder, a path that cannot be asked about, a folder whose entries cannot all be read, a folder with more than
-/// `MAX_FOLDER_ENTRIES` entries). `kind` is 1 for a thumbnail that falls back to an icon, 2 for one that does not and 3 for a
-/// folder's own picture: the shell caches pictures of files only, so a folder of albums was drawn again on every visit,
+/// `MAX_FOLDER_ENTRIES` entries). `kind` is 1 for a thumbnail that falls back to an icon, 2 for one that does not and 5 (3 until
+/// 2026-12-18, see `thumbs::make_or_read`) for a folder's own picture: the shell caches pictures of files only, so a folder of albums was drawn again on every visit,
 /// 43 ms a tile (issue 1342).
 pub fn key_for(path: &Path, px: u32, fit: u32, kind: u8) -> Option<(Arc<Store>, Key)> {
     if px > MAX_PX || fit > MAX_PX {
@@ -471,6 +471,40 @@ pub fn get_safe(store: &Store, key: &Key) -> Option<Bgra> {
 /// `put` that cannot take its caller down.
 pub fn put_safe(store: &Store, key: &Key, b: &Bgra) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.put(key, b)));
+}
+
+/// How many pictures may wait for `put_later`'s thread. When it is that far behind, a worker writes its picture itself.
+const WRITE_QUEUE: usize = 64;
+
+/// `put_safe` on a thread of its own: a write takes 5 to 20 ms, and the worker goes on to the next picture at once.
+pub fn put_later(store: Arc<Store>, key: Key, b: Arc<Bgra>) {
+    type Job = (Arc<Store>, Key, Arc<Bgra>);
+    static QUEUE: OnceLock<Option<crossbeam_channel::Sender<Job>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(WRITE_QUEUE);
+        std::thread::Builder::new()
+            .name("rf-thumb-write".into())
+            .spawn(move || {
+                // (lowest CPU and I/O priority, as the thumbnail workers)
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                }
+                for (store, key, b) in rx {
+                    put_safe(&store, &key, &b);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let (store, key, b) = match queue {
+        Some(tx) => match tx.try_send((store, key, b)) {
+            Ok(()) => return,
+            Err(full_or_gone) => full_or_gone.into_inner(),
+        },
+        None => (store, key, b),
+    };
+    put_safe(&store, &key, &b);
 }
 
 #[cfg(test)]
@@ -624,6 +658,19 @@ mod tests {
         assert!(bytes > 0);
         assert_eq!(s.measure().0, 0);
         assert!(s.get(&key(1)).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_picture_put_later_is_written_by_its_own_thread() {
+        let dir = temp("later");
+        let s = Arc::new(Store::new(dir.clone(), 1 << 30));
+        put_later(s.clone(), key(7), Arc::new(picture(48, 32, false)));
+        let started = std::time::Instant::now();
+        while s.get(&key(7)).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
