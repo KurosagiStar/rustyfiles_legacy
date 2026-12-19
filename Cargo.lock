@@ -7882,6 +7882,7 @@ dependencies = [
  "rf-glass",
  "rf-shellguard",
  "rf-startup",
+ "rf-win",
  "roxmltree 0.20.0",
  "russh",
  "russh-sftp",
