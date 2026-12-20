@@ -49,6 +49,7 @@ const MENU_COPY_NAME: u32 = 26;
 const MENU_COPY_STEM: u32 = 27;
 const MENU_REMOVE_TAG: u32 = 28;
 const MENU_REFRESH: u32 = 29;
+const MENU_PASTE_SHORTCUT: u32 = 30;
 /// The rows of the classic menu's second menu for Ferry: a device nearby each, then the settings.
 const MENU_FERRY_BASE: u32 = 10_000;
 
@@ -1438,6 +1439,7 @@ impl FolderView {
                 item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")),
                 item(MENU_NEW_TEXT, t!("Yeni metin belgesi")),
                 ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: rf_win::clipboard::can_paste() },
+                ExtraItem { id: MENU_PASTE_SHORTCUT, label: t!("Kısayol yapıştır").into(), enabled: rf_win::clipboard::has_files() },
                 item(MENU_TERMINAL, t!("Terminalde aç")),
                 item(MENU_TERMINAL_ADMIN, t!("Terminalde yönetici olarak aç")),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -1571,6 +1573,12 @@ impl FolderView {
                         window.activate_window();
                     }
                 });
+            }
+            if outcome == MenuOutcome::Custom(MENU_PASTE_SHORTCUT) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |v, cx| v.paste_shortcuts(window, cx));
+                });
+                return;
             }
             let _ = this.update(cx, |v, cx| match outcome {
                 MenuOutcome::Custom(MENU_PASTE) => {
