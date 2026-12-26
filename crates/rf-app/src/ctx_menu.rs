@@ -605,6 +605,26 @@ impl FolderView {
             }
             None => {}
         }
+        // Pin/unpin directly to WinRust's Start menu (%APPDATA%\topbar-start.txt).
+        if items.len() == 1
+            && !in_archive
+            && !rf_win::ftp::is_remote(&items[0])
+            && rf_win::winrust_pins::is_pinnable(&items[0], single_dir)
+        {
+            let p = items[0].clone();
+            let pinned = rf_win::winrust_pins::is_pinned(&p);
+            let label = if pinned { t!("Başlat'tan kaldır") } else { t!("Başlat'a sabitle") };
+            let ic = if pinned { icon(L::PinOff) } else { icon(L::Pin) };
+            v.push(Item::action(label, ic, move |_, cx| {
+                let p = p.clone();
+                cx.background_spawn(async move {
+                    if let Err(e) = rf_win::winrust_pins::toggle(&p) {
+                        log::warn!("winrust start pin: {e:#}");
+                    }
+                })
+                .detach();
+            }));
+        }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
             let d = target_dir.clone();

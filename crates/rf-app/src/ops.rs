@@ -1,4 +1,4 @@
-﻿//! File operations, clipboard, inline rename and the native context menu for a FolderView.
+//! File operations, clipboard, inline rename and the native context menu for a FolderView.
 //! Everything that can block runs on worker threads or the shell STA thread.
 
 #[cfg(target_os = "linux")]
@@ -50,6 +50,7 @@ const MENU_COPY_STEM: u32 = 27;
 const MENU_REMOVE_TAG: u32 = 28;
 const MENU_REFRESH: u32 = 29;
 const MENU_PASTE_SHORTCUT: u32 = 30;
+const MENU_PIN_START: u32 = 31;
 /// The rows of the classic menu's second menu for Ferry: a device nearby each, then the settings.
 const MENU_FERRY_BASE: u32 = 10_000;
 
@@ -1456,6 +1457,17 @@ impl FolderView {
                 v.push(item(MENU_TERMINAL, t!("Terminalde aç")));
                 v.push(item(MENU_TERMINAL_ADMIN, t!("Terminalde yönetici olarak aç")));
             }
+            if items.len() == 1
+                && !rf_win::ftp::is_remote(&items[0])
+                && rf_win::winrust_pins::is_pinnable(&items[0], single_dir)
+            {
+                let label = if rf_win::winrust_pins::is_pinned(&items[0]) {
+                    t!("Başlat'tan kaldır")
+                } else {
+                    t!("Başlat'a sabitle")
+                };
+                v.push(item(MENU_PIN_START, label));
+            }
             v.push(item(MENU_COPY_PATH, t!("Yolu kopyala\tCtrl+Shift+C")));
             v.push(item(MENU_COPY_NAME, t!("Adı kopyala")));
             if !single_dir {
@@ -1606,6 +1618,16 @@ impl FolderView {
                     cx.emit(crate::folder_view::FolderEvent::OpenInNewTab(rf_core::Location::Path(target_dir.clone())))
                 }
                 MenuOutcome::Custom(MENU_PIN) => v.pin(target_dir.clone(), cx),
+                MenuOutcome::Custom(MENU_PIN_START) => {
+                    if let Some(p) = tag_items.first().cloned() {
+                        cx.background_spawn(async move {
+                            if let Err(e) = rf_win::winrust_pins::toggle(&p) {
+                                log::warn!("winrust start pin: {e:#}");
+                            }
+                        })
+                        .detach();
+                    }
+                }
                 MenuOutcome::Custom(id @ (MENU_EXTRACT_HERE | MENU_EXTRACT_TO | MENU_EXTRACT_SMART)) => {
                     use crate::status_center::ExtractTo;
                     let to = match id {
