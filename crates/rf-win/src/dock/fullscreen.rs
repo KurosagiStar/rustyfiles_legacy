@@ -86,7 +86,10 @@ pub struct Foreground {
 /// borderless topmost window on every monitor, seen on a user's PC where Print Screen closed the open panel), and the capture tools
 /// people bind to it in its place (issue 2819: PixPin's shortcut took the foreground while its overlay was up, and the dock went out
 /// of the picture with the area the user was picking).
-pub const CAPTURE_EXES: [&str; 9] = [
+///
+/// Click to Do (`ClickToDo.exe`, Copilot+ PCs) is the same kind of overlay: Windows lays it over every monitor for a moment at each
+/// press of the Windows key, and the docks of the other monitors blinked with it (issue 6110, found by the reporter).
+pub const CAPTURE_EXES: [&str; 10] = [
     "SnippingTool.exe",
     "ScreenClippingHost.exe",
     "ScreenSketch.exe",
@@ -96,6 +99,7 @@ pub const CAPTURE_EXES: [&str; 9] = [
     "Lightshot.exe",
     "flameshot.exe",
     "PixPin.exe",
+    "ClickToDo.exe",
 ];
 
 /// Whether `path` (a program's path or file name) is one of [`CAPTURE_EXES`].
@@ -170,7 +174,7 @@ pub const UWP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// `#32769` is the desktop window itself, the root of every other: visible, without a title bar, as large as the primary monitor. No
 /// walk over the windows meets it, but a chain of owners can end at it: Zoom makes it the owner of its thumbnail's windows while the
 /// meeting is minimised, so the thumbnail in front was taken for a dialog of a full-screen Zoom (issue 2944).
-pub const SHELL_CLASSES: [&str; 10] = [
+pub const SHELL_CLASSES: [&str; 12] = [
     "#32769",
     "Shell_LightDismissOverlay",
     "Progman",
@@ -180,6 +184,10 @@ pub const SHELL_CLASSES: [&str; 10] = [
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
     "MultitaskingViewFrame",
+    // During Win+Ctrl+Left/Right the centre probe can hit Explorer's borderless switcher on each monitor (#2675).
+    "VirtualDesktopHotkeySwitcher",
+    // Win+Comma puts a monitor-sized Peek overlay in the foreground (#2675, #2676).
+    "LivePreview",
     "TaskListThumbnailWnd",
 ];
 
@@ -274,6 +282,37 @@ pub fn same_app_fullscreen_behind(behind: &[BehindWindow]) -> bool {
     false
 }
 
+/// Whether a parent or owner of `h` is a window of the shell (the desktop's `Progman`/`WorkerW`). Desktop-icon organisers hang a
+/// transparent overlay over the whole virtual desktop on the desktop window; clicking the empty desktop makes it the foreground
+/// window, and it covers every monitor, so the dock hid as for a full-screen program (issue 4702, 360 Desktop Assistant).
+fn has_shell_ancestor(h: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_PARENT, GW_OWNER, GetAncestor, GetClassNameW, GetWindow};
+    let class_of = |w| {
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(w, &mut class) };
+        String::from_utf16_lossy(&class[..n.max(0) as usize])
+    };
+    let mut cur = h;
+    for _ in 0..6 {
+        let parent = unsafe { GetAncestor(cur, GA_PARENT) };
+        let owner = unsafe { GetWindow(cur, GW_OWNER) }.unwrap_or_default();
+        for up in [parent, owner] {
+            // (the desktop window itself, "#32769", is every top-level window's parent: not a sign of a shell overlay)
+            if !up.0.is_null() && up != cur {
+                let c = class_of(up);
+                if c != "#32769" && is_shell_class(&c) {
+                    return true;
+                }
+            }
+        }
+        if parent.0.is_null() || parent == cur || class_of(parent) == "#32769" {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
 /// Reads window information for any given HWND. `None` when there is none or it cannot be measured.
 pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foreground> {
     use windows::Win32::Foundation::RECT;
@@ -298,7 +337,7 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
             // test knows this process's covers, the second reads the mark every cover of a build with this change carries, so that the
             // cover of ANOTHER host process of such a build is not taken for a game either. A cover of an older build carries no mark
             // and is not recognised; the cover pin, not this test, is what keeps a cover from ever reaching all four edges)
-            shell: is_shell_class(&class) || crate::desktop::cover::is_cover(h.0 as isize) || crate::desktop::cover::is_marked_cover(h.0 as isize),
+            shell: is_shell_class(&class) || has_shell_ancestor(h) || crate::desktop::cover::is_cover(h.0 as isize) || crate::desktop::cover::is_marked_cover(h.0 as isize),
             own: pid == GetCurrentProcessId(),
             caption: has_caption(style),
             maximized_frame: has_maximized_frame(style),
@@ -371,6 +410,21 @@ pub fn on_monitor(monitor: Rect) -> bool {
 
     // 3. Bounded Z-order walk (at most 15 windows, early exit on first match on this monitor)
     topmost_on_monitor(monitor)
+}
+
+/// What [`on_monitor`] looks at first, for a log line: the window in front and the one at the middle of `monitor`, each with its
+/// rectangle. A Dock that goes away for a moment says so little on the screen that only the window's name tells why (issue 6110).
+pub fn seen_on(monitor: Rect) -> String {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, WindowFromPoint};
+    let line = |h: windows::Win32::Foundation::HWND| {
+        let rect = window_info(h).map_or_else(String::new, |w| format!(" {},{} {}x{}", w.rect.left, w.rect.top, w.rect.width(), w.rect.height()));
+        format!("{}{rect}", crate::window::describe(h.0 as isize))
+    };
+    let middle = POINT { x: monitor.left + monitor.width() / 2, y: monitor.top + monitor.height() / 2 };
+    // SAFETY: plain reads of the window in front and of the one at a point; both may be gone by the time they are described.
+    let (front, middle) = unsafe { (GetForegroundWindow(), GetAncestor(WindowFromPoint(middle), GA_ROOT)) };
+    format!("in front: {}; in the middle: {}", line(front), line(middle))
 }
 
 /// Whether `hwnd` is a dialog/popup belonging to a full-screen window of the same app on `monitor`:
@@ -556,11 +610,72 @@ pub fn exclusive_d3d() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
+/// Whether a program in front holds the screen in exclusive full screen, read two ways: Windows says so ([`exclusive_d3d`]), or the
+/// monitor of the window in front runs at another resolution than the one the user set (the registry's mode).
+///
+/// WHY THE SECOND WAY (Discord thread 1583893420416442428, CS2 in exclusive full screen at 1440x1080): with Windows' fullscreen
+/// optimizations a game set to exclusive is not reported as `QUNS_RUNNING_D3D_FULL_SCREEN`, so HyperIsland showed over it and every
+/// music change threw the game out. Only an exclusive full-screen program changes the monitor's mode for itself (a borderless window
+/// cannot), so a mode that differs from the saved one while a full-screen window is in front is that case. A game at the monitor's own
+/// resolution is still not caught this way.
+pub fn exclusive_full_screen() -> bool {
+    exclusive_d3d() || foreground_monitor_mode_changed()
+}
+
+/// Whether two display modes (width, height) differ, a mode that could not be read (0 by 0) never counting as a change.
+pub fn mode_differs(current: (u32, u32), saved: (u32, u32)) -> bool {
+    current.0 > 0 && current.1 > 0 && saved.0 > 0 && saved.1 > 0 && current != saved
+}
+
+/// Whether the monitor of the window in front runs at another resolution than the registry's mode for it (see [`exclusive_full_screen`]).
+fn foreground_monitor_mode_changed() -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
+        MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: plain reads of the foreground window's monitor and of its display modes; a monitor that went meanwhile fails and answers no.
+    unsafe {
+        let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() {
+            return false;
+        }
+        let device = windows::core::PCWSTR(mi.szDevice.as_ptr());
+        let read = |which| {
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(device, which, &mut dm).as_bool() { (dm.dmPelsWidth, dm.dmPelsHeight) } else { (0, 0) }
+        };
+        mode_differs(read(ENUM_CURRENT_SETTINGS), read(ENUM_REGISTRY_SETTINGS))
+    }
+}
+
 /// Whether a full-screen application is in front on the primary monitor right now. Cheap (a few window calls): fine to call every
 /// half second or on every foreground change.
 pub fn on_primary() -> bool {
     let Some(m) = super::system::primary_monitor() else { return false };
     on_monitor(m.rect)
+}
+
+/// Whether the window in front is a full screen application on its own monitor (issue 4248). The HyperSearch
+/// hotkey asks this so it stays closed over a game on any monitor and not only the primary one. The decision
+/// is the same one the dock uses so a maximised window and a screenshot overlay never count.
+pub fn foreground_is_fullscreen() -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+    let Some(fg) = foreground() else { return false };
+    let center = POINT { x: fg.rect.left + fg.rect.width() / 2, y: fg.rect.top + fg.rect.height() / 2 };
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: a plain read of the monitor rectangle. A monitor that went meanwhile answers false.
+    if !unsafe { GetMonitorInfoW(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    is_fullscreen(Some(&fg), Rect::new(m.left, m.top, m.right, m.bottom))
 }
 
 #[cfg(test)]
@@ -584,6 +699,13 @@ mod tests {
     }
 
     #[test]
+    fn the_log_line_names_the_window_in_front_and_the_one_in_the_middle() {
+        // read-only; with nothing in front (a locked session) the line says "none"
+        let line = seen_on(super::super::system::primary_monitor().expect("a primary monitor").rect);
+        assert!(line.starts_with("in front: ") && line.contains("; in the middle: "), "{line}");
+    }
+
+    #[test]
     fn a_screenshot_overlay_is_never_full_screen() {
         // (Snipping Tool's overlay: a borderless window over the whole monitor, in front while the user picks the area)
         assert!(!is_fullscreen(Some(&Foreground { capture: true, ..fg(MON) }), MON));
@@ -601,6 +723,8 @@ mod tests {
         assert!(is_capture_exe("sharex.exe"));
         // (issue 2819: PixPin's screenshot shortcut)
         assert!(is_capture_exe(r"C:\Program Files\PixPin\PixPin.exe"));
+        // (issue 6110: Windows' Click to Do overlay at the Windows key)
+        assert!(is_capture_exe("ClickToDo.exe"));
         assert!(!is_capture_window(0));
     }
 
@@ -612,6 +736,24 @@ mod tests {
         f.caption = false;
         f.shell = is_shell_class("Shell_LightDismissOverlay");
         assert!(!is_fullscreen(Some(&f), Rect::new(0, 0, 2560, 1440)));
+    }
+
+    #[test]
+    fn switching_virtual_desktops_does_not_hide_the_dock_on_any_monitor() {
+        // Explorer covered each of three monitors with a separate popup (#2675).
+        for left in [-1920, 0, 1920] {
+            let monitor = Rect::new(left, 0, left + 1920, 1080);
+            let popup = Foreground { borderless_popup: true, ..fg(monitor) };
+            assert!(is_fullscreen(Some(&popup), monitor));
+            let switcher = Foreground { shell: is_shell_class("VirtualDesktopHotkeySwitcher"), ..popup };
+            assert!(!is_fullscreen(Some(&switcher), monitor));
+        }
+    }
+
+    #[test]
+    fn peeking_at_the_desktop_does_not_hide_the_dock() {
+        let peek = Foreground { shell: is_shell_class("LivePreview"), borderless_popup: true, ..fg(MON) };
+        assert!(!is_fullscreen(Some(&peek), MON));
     }
 
     #[test]
@@ -759,6 +901,14 @@ mod tests {
     }
 
     /// Read-only: the live read of the window in front is self-consistent (a rectangle that is not inverted, or no window at all).
+    #[test]
+    fn a_changed_display_mode_counts_only_when_both_modes_were_read() {
+        assert!(mode_differs((1440, 1080), (2560, 1440)));
+        assert!(!mode_differs((2560, 1440), (2560, 1440)));
+        assert!(!mode_differs((0, 0), (2560, 1440)));
+        assert!(!mode_differs((1440, 1080), (0, 0)));
+    }
+
     #[test]
     fn the_live_read_is_sane() {
         if let Some(f) = foreground() {

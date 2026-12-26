@@ -31,7 +31,11 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 - **Layout.** `crates/rf-app` is the interface (GPUI), `rf-win` everything that talks to Windows,
   `rf-core`, `rf-archive` and `rf-nearby` are shared with the macOS app, `rf-dialog` is the DLL that
   runs inside other programs for Open/Save, `rf-shellguard` watches the Explorer replacement,
-  `rf-convert` is the converter's core (pure Rust: what turns into what, and the writing). The
+  `rf-convert` is the converter's core (pure Rust: what turns into what, and the writing),
+  `rf-i18n` the interface languages (`t!`; the English pairs stay in `crates/rf-app/src/i18n_en.rs`
+  and the locale files in `crates/rf-app/locales`), `rf-settings` the settings' values, defaults and file (what a change does
+  in the program stays in rf-app's `settings.rs`). DirectLook runs inside `rustyfiles.exe`
+  (`--directlook`); `rf-launcher` builds the small `directlook.exe` that starts it. The
   macOS app (`macos/`, `crates/rf-mac`) is outside the Windows workspace and builds on a Mac only:
   if you change a public type in a shared crate, search `crates/rf-mac` for its uses.
 - **Nothing waits on the interface thread.** Disk, shell and network calls run on a background
@@ -49,6 +53,14 @@ cargo test -p rf-app -p rf-win -p rf-core
 cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 ```
 
+- **Sharing the machine with other agents or worktrees:** run builds through the guard:
+  `scripts\cargo-guard.cmd test -p rf-app` (Windows) or `scripts/cargo-guard.sh test -p rf-app`
+  (Linux/macOS). It runs one cargo build at a time, limits `CARGO_BUILD_JOBS` to 4, turns off
+  incremental compilation and dev/test debug info, and lowers the build's priority, so parallel
+  builds do not saturate the CPU and memory or grow `target` by tens of GB. A toolchain can be
+  passed first (`scripts\cargo-guard.cmd +1.100.1 test -p rf-core`). Use the `.cmd` from
+  PowerShell: calling the `.ps1` directly drops `--` before it reaches cargo. When Cargo uses a
+  shared `build.build-dir`, clean with `cargo clean -p <crate>`, never plain `cargo clean`.
 - **Try it in a copy with its own settings**, never on the user's real ones:
   `RUSTYFILES_CONFIG_DIR=<empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`.
 - Do not end `explorer.exe`, change the shell in the registry, or do anything that asks for
@@ -77,3 +89,15 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 - **Say what you did not try.** "Compiles and the tests pass" is not "works": if the change was never
   run on a real window, write that. An honest "untested on Windows 10" is worth more than a
   confident summary.
+- **One line for the update notes**, if people will notice the change: what they can do now, in plain words, under about 120
+  characters ("none" if they will not). How the notes are written: [docs/release-notes.md](docs/release-notes.md).
+
+## When you are asked to write the update notes
+
+Follow [docs/release-notes.md](docs/release-notes.md), for the release on GitHub and for the "What's new" page. On top of it:
+
+- **Write only what you found** in the merged pull requests and commits since the last version. No change, number or contributor
+  from memory, and no picture that shows something the program does not do.
+- **Lose nobody and nothing**: compare the finished notes with the list of merged pull requests, every contributor and link included.
+- **Say what you left out**, and which highlights still need a picture. The maintainer decides and publishes; never edit a
+  release yourself.

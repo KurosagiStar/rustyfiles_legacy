@@ -105,6 +105,9 @@ pub enum Item {
     Recommended,
     /// A folder of the pinned grid (issue 88): it moves in the grid and goes nowhere else.
     Folder,
+    /// An app inside an open folder of the pinned grid (issue 3990): it reorders inside the folder and leaves it when dropped outside
+    /// the folder's card.
+    FolderApp,
 }
 
 /// The pinned grid as it stands on the screen: the cells of the page that is shown. Panel pixels.
@@ -203,11 +206,23 @@ pub fn where_is(panel: (f32, f32), screen: (i32, i32), scene: &Scene) -> Where {
     Where::Outside
 }
 
+/// Where the pointer is during a drag of an app inside an open folder (issue 3990): over a cell of the folder's grid, elsewhere inside
+/// the folder's card (`card` is `(x, y, width, height)` in panel pixels), or outside the card (letting go there takes the app out).
+pub fn where_in_folder(panel: (f32, f32), card: (f32, f32, f32, f32), grid: Option<Grid>) -> Where {
+    if let Some(slot) = grid.and_then(|g| g.slot_at(panel)) {
+        return Where::Grid(slot);
+    }
+    let in_card = panel.0 >= card.0 && panel.1 >= card.1 && panel.0 < card.0 + card.2 && panel.1 < card.1 + card.3;
+    if in_card { Where::Panel } else { Where::Outside }
+}
+
 /// What letting go does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drop {
     /// The pin goes to this slot of the grid.
     Reorder { to: usize },
+    /// The app is taken out of its open folder (issue 3990).
+    TakeOutOfFolder,
     /// The app is added to the dock's own pins (at the end of the pinned part).
     PinToDock,
     /// The app becomes a launcher of the dock's left island (at the end of that island's own list).
@@ -227,6 +242,9 @@ pub fn drop_for(item: Item, at: Where, from: Option<usize>, system_ok: bool) -> 
         // a file is a real drag from the first moment
         (Item::Recommended, _) => Drop::HandToSystem,
         (Item::Pinned | Item::Folder, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
+        (Item::FolderApp, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
+        (Item::FolderApp, Where::Panel) => Drop::Nothing,
+        (Item::FolderApp, Where::Island | Where::LeftIsland | Where::Outside) => Drop::TakeOutOfFolder,
         (Item::Folder, Where::Island | Where::LeftIsland | Where::Outside) => Drop::NotAllowed,
         (Item::Listed, Where::Grid(_)) | (_, Where::Panel) => Drop::Nothing,
         (_, Where::Island) => Drop::PinToDock,
@@ -385,6 +403,16 @@ pub fn apply_tile_move(file_len: usize, tiles: &[Vec<usize>], from: usize, to: u
         }
     }
     out
+}
+
+/// The new order of the pin FILE after app `from` inside folder tile `folder_tile` is dropped at slot `to` of that folder (issue
+/// 3990). The folder's shown pins trade places among the file positions they already occupy, so the folder stays in its grid slot and
+/// uninstalled pins or other tiles stay untouched.
+pub fn apply_folder_move(file_len: usize, tiles: &[Vec<usize>], folder_tile: usize, from: usize, to: usize) -> Vec<usize> {
+    let Some(members) = tiles.get(folder_tile) else {
+        return (0..file_len).collect();
+    };
+    apply_move(file_len, members, from, to)
 }
 
 /// A folder name not taken by any pin: "Klasör" ("Folder"), then "Klasör 2", "Klasör 3" ... (`base` is the word in the user's language).
@@ -695,7 +723,12 @@ fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<Listed>) {
         let p = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() && depth > 0 => collect_shortcuts(&p, depth - 1, out),
-            Ok(t) if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => here.push(Listed { path: p, shown: None }),
+            Ok(t)
+                if t.is_file()
+                    && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("url")) =>
+            {
+                here.push(Listed { path: p, shown: None })
+            }
             _ => {}
         }
     }
@@ -872,11 +905,75 @@ fn as_dock_app(p: &PinnedApp) -> DockApp {
     }
 }
 
+/// Where a pin of the Start panel sits in the dock's pin file: `(in_left, index)`.
+/// Checks the pin file's own matching rules first, and falls back to the executable path when the Start pin
+/// carries an AppUserModelID that the dock pin lacks (`as_dock_app` drops `exe` when `aumid` is set).
+/// Two pins with different AppUserModelIDs (for example a browser and its web app) are never confused.
+fn find_on_dock(file: &PinFile, p: &PinnedApp) -> Option<(bool, usize)> {
+    let app = as_dock_app(p);
+    if !app.key.is_empty() {
+        if let Some(i) = file.find(&app) {
+            return Some((false, i));
+        }
+        if let Some(i) = file.find_left(&app) {
+            return Some((true, i));
+        }
+    }
+    if p.aumid.is_some()
+        && let Some(exe) = p.exe.as_deref().filter(|e| !e.is_empty())
+    {
+        let exe = exe.to_lowercase();
+        let same_exe = |pin: &OwnPin| {
+            if pin.aumid.is_some() {
+                return false;
+            }
+            match &pin.exe {
+                Some(e) => e.to_lowercase() == exe,
+                None => matches!(&pin.launch, super::ownpins::LaunchRec::Exe { path, .. } if path.to_string_lossy().to_lowercase() == exe),
+            }
+        };
+        if let Some(i) = file.pins.iter().position(same_exe) {
+            return Some((false, i));
+        }
+        if let Some(i) = file.left.iter().position(same_exe) {
+            return Some((true, i));
+        }
+    }
+    None
+}
+
 /// Whether the dock's own list has this app already.
 pub fn already_on_dock(file: &PinFile, p: &PinnedApp) -> bool {
     // (an app with no identity at all cannot be told from another: it is not added)
     let app = as_dock_app(p);
-    app.key.is_empty() || file.is_pinned(&app)
+    app.key.is_empty() || find_on_dock(file, p).is_some()
+}
+
+/// Whether this app is on the middle island's pin list or the left island's launchers.
+/// Unlike [`already_on_dock`], a pin with no identity returns `false`.
+pub fn on_dock_lists(pins: &[PinnedApp], left: &[PinnedApp], p: &PinnedApp) -> bool {
+    let file = PinFile {
+        version: 1,
+        seeded: true,
+        pins: pins.iter().map(OwnPin::from_pinned).collect(),
+        left: left.iter().map(OwnPin::from_pinned).collect(),
+    };
+    find_on_dock(&file, p).is_some()
+}
+
+/// Removes the app from the dock's own list (middle island's pins or left island's launchers). False: nothing changed.
+pub fn remove_from_dock(file: &mut PinFile, p: &PinnedApp) -> bool {
+    match find_on_dock(file, p) {
+        Some((false, i)) => {
+            file.pins.remove(i);
+            true
+        }
+        Some((true, i)) => {
+            file.left.remove(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Adds the app to the end of the dock's list unless it is on it. `keep` is given the pin (the caller copies the shortcut into the
@@ -1005,6 +1102,45 @@ mod folder_tests {
         assert!(!rename_folder(&mut pins, "Folder", "  "), "empty");
         assert!(rename_folder(&mut pins, "Folder", "Games"));
         assert_eq!(pins[0].folder.as_deref(), Some("Games"));
+    }
+
+    #[test]
+    fn an_app_in_an_open_folder_reorders_within_it_and_leaves_when_dropped_outside_the_card() {
+        let pins = vec![
+            pin("x", None),
+            pin("a", Some("Tools")),
+            pin("gone", Some("Tools")),
+            pin("b", Some("Tools")),
+            pin("y", None),
+            pin("c", Some("Tools")),
+        ];
+        // "gone" is not installed: shown positions of "Tools" are [1, 3, 5]
+        let shown = vec![0, 1, 3, 4, 5];
+        let t = tiles(&pins, &shown);
+        assert_eq!(t[1], vec![1, 3, 5]);
+        // move "c" (slot 2) to the front (slot 0) of "Tools"
+        let moved = permuted(&pins, &apply_folder_move(pins.len(), &t, 1, 2, 0));
+        assert_eq!(
+            moved.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["x", "c", "gone", "a", "y", "b"],
+            "only the shown apps of the folder trade places; uninstalled and other pins stay put"
+        );
+        // the folder keeps its place in the grid and now starts with "c"
+        let t2 = tiles(&moved, &shown);
+        assert_eq!(t2[1], vec![1, 3, 5]);
+
+        let grid = Grid { origin: (100.0, 100.0), cell: (80.0, 80.0), cols: 4, rows: 1, first: 0, count: 3 };
+        let card = (84.0, 40.0, 352.0, 156.0);
+        assert_eq!(where_in_folder((110.0, 110.0), card, Some(grid)), Where::Grid(0));
+        assert_eq!(where_in_folder((270.0, 110.0), card, Some(grid)), Where::Grid(2));
+        // on the card's title bar (inside card, outside grid): nothing happens
+        assert_eq!(where_in_folder((150.0, 60.0), card, Some(grid)), Where::Panel);
+        assert_eq!(drop_for(Item::FolderApp, Where::Panel, Some(0), true), Drop::Nothing);
+        assert_eq!(drop_for(Item::FolderApp, Where::Grid(0), Some(0), true), Drop::Nothing);
+        assert_eq!(drop_for(Item::FolderApp, Where::Grid(2), Some(0), true), Drop::Reorder { to: 2 });
+        // outside the card: taken out of the folder
+        assert_eq!(where_in_folder((20.0, 20.0), card, Some(grid)), Where::Outside);
+        assert_eq!(drop_for(Item::FolderApp, Where::Outside, Some(0), true), Drop::TakeOutOfFolder);
     }
 }
 
@@ -1473,6 +1609,38 @@ mod tests {
         let mut file = PinFile::default();
         assert!(!add_to_dock(&mut file, &nameless, |p| p));
         assert!(file.pins.is_empty());
+        assert!(!on_dock_lists(&[], &[], &nameless));
+        assert!(!remove_from_dock(&mut file, &nameless));
+    }
+
+    #[test]
+    fn start_pin_matches_and_removes_dock_pins_across_aumid_exe_and_left_lists() {
+        let steam_dock = pinned("Steam", None, Some(r"C:\Program Files (x86)\Steam\steam.exe"), Launch::Link(PathBuf::from(r"C:\cfg\dock-pins\Steam.lnk")));
+        let pwa_dock = pinned("Example App", Some("chrome._crx_abc"), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Launch::Link(PathBuf::from(r"C:\cfg\dock-pins\Example.lnk")));
+        let left_tool = pinned("LeftTool", None, None, Launch::Exe { path: PathBuf::from(r"C:\Tools\left.exe"), args: String::new() });
+        let mut file = PinFile::default();
+        file.seed(&[steam_dock.clone(), pwa_dock.clone()]);
+        file.left.push(OwnPin::from_pinned(&left_tool));
+
+        // Start menu shortcut carries an AUMID while the dock pin only has the executable path.
+        let steam_start = pinned("Steam", Some("Valve.Steam.Client"), Some(r"C:\Program Files (x86)\Steam\Steam.exe"), Launch::Link(PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Steam\Steam.lnk")));
+        assert!(already_on_dock(&file, &steam_start));
+        assert!(on_dock_lists(&[steam_dock.clone(), pwa_dock.clone()], &[left_tool.clone()], &steam_start));
+
+        // A different AUMID sharing the same executable is not treated as the same app.
+        let chrome_start = pinned("Google Chrome", Some("Chrome"), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Launch::Link(PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Google Chrome.lnk")));
+        assert!(!already_on_dock(&file, &chrome_start));
+        assert!(!on_dock_lists(&[steam_dock.clone(), pwa_dock.clone()], &[left_tool.clone()], &chrome_start));
+
+        // Removing Steam removes the matched pin; removing a left-island launcher removes it from `left`.
+        assert!(remove_from_dock(&mut file, &steam_start));
+        assert_eq!(file.pins.len(), 1);
+        assert_eq!(file.pins[0].name, "Example App");
+        let left_start = pinned("LeftTool", Some("Vendor.LeftTool"), Some(r"C:\Tools\left.exe"), Launch::Link(PathBuf::from(r"C:\Start\LeftTool.lnk")));
+        assert!(on_dock_lists(&[], &[left_tool], &left_start));
+        assert!(remove_from_dock(&mut file, &left_start));
+        assert!(file.left.is_empty());
+        assert!(!remove_from_dock(&mut file, &steam_start));
     }
 
     #[test]

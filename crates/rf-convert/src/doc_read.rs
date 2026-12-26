@@ -541,6 +541,12 @@ fn load_picture(src: &str, alt: &str, base: Option<&Path>, lost: &mut Lost) -> O
     };
     let rel = percent_decode(src.split(['#', '?']).next().unwrap_or(""));
     let rel = rel.trim_start_matches("file:///");
+    // A document must not make this PC sign in to a server of its choosing: a `\\server\share` address is a picture elsewhere, as a
+    // web address is (reported privately). One beside a document that is on a share is named by its relative path and still read.
+    if rel.starts_with(['/', '\\']) && rel[1..].starts_with(['/', '\\']) {
+        lost.remote_pictures += 1;
+        return None;
+    }
     let path: PathBuf = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { base.join(rel) };
     // (a picture is a file of a sane size)
     let ok = std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= 64 * 1024 * 1024).unwrap_or(false);
@@ -810,7 +816,7 @@ fn html_inner(text: &str, base: Option<&Path>) -> Document {
     let mut blocks = Vec::new();
     html_blocks(&tree, &mut blocks, &Style::default(), false, &mut cx);
     let title = find_title(&tree).unwrap_or_default();
-    Document { title, blocks, notes: cx.lost.into_notes() }
+    Document { title, blocks, notes: cx.lost.into_notes(), ..Document::default() }
 }
 
 fn find_title(nodes: &[Node]) -> Option<String> {
@@ -1187,10 +1193,17 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     if zip_text(&mut cx.zip, "word/comments.xml").is_some_and(|t| t.contains("<w:comment ")) {
         cx.lost.other("comments are not carried");
     }
+    // the page the document was set on: the last section properties in the body carry its size, and Word
+    // writes a landscape page wider than it is tall with the orientation named beside it (issue 4060)
+    let landscape = doc.descendants().filter(|n| is_el(*n, "pgSz")).last().is_some_and(|pg| {
+        let w = attr(pg, "w").and_then(|v| v.parse::<u64>().ok());
+        let h = attr(pg, "h").and_then(|v| v.parse::<u64>().ok());
+        attr(pg, "orient") == Some("landscape") || matches!((w, h), (Some(w), Some(h)) if w > h)
+    });
     let title = zip_text(&mut cx.zip, "docProps/core.xml")
         .and_then(|t| xml(&t).ok().and_then(|d| d.descendants().find(|n| is_el(*n, "title")).and_then(|n| n.text().map(|s| s.trim().to_string()))))
         .unwrap_or_default();
-    Ok(Document { title, blocks, notes: cx.lost.into_notes() })
+    Ok(Document { title, blocks, landscape, notes: cx.lost.into_notes() })
 }
 
 /// A list being built while paragraphs of a list go by.
@@ -1385,7 +1398,7 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                             Some("separate") => {
                                 in_instr = false;
                                 let t = instr.trim();
-                                if t.len() > 9 && t[..9].eq_ignore_ascii_case("HYPERLINK") {
+                                if t.get(..9).is_some_and(|f| f.eq_ignore_ascii_case("HYPERLINK")) {
                                     let url = t[9..].trim().trim_matches('"').trim().to_string();
                                     let url = url.split('"').next().unwrap_or("").to_string();
                                     if !url.is_empty() && !t.contains("\\l ") {
@@ -1549,7 +1562,7 @@ pub fn epub(bytes: &[u8]) -> anyhow::Result<Document> {
         lost.other.extend(l.other);
         blocks.extend(chunk);
     }
-    Ok(Document { title, blocks, notes: lost.into_notes() })
+    Ok(Document { title, blocks, notes: lost.into_notes(), ..Document::default() })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -1601,11 +1614,20 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             cx.list_styles.insert(name, ordered);
         }
     }
+    // the page layout says whether the page is landscape, in words or in its width and height (issue 4060)
+    let landscape = style_docs.iter().any(|text| {
+        xml(text).is_ok_and(|d| {
+            d.descendants().filter(|n| is_el(*n, "page-layout-properties")).any(|p| {
+                let side = |name: &str| attr(p, name).and_then(|v| v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f64>().ok());
+                attr(p, "print-orientation") == Some("landscape") || matches!((side("page-width"), side("page-height")), (Some(w), Some(h)) if w > h)
+            })
+        })
+    });
     let body = doc.descendants().find(|n| is_el(*n, "text")).context("the document has no text")?;
     let mut blocks = Vec::new();
     odt_blocks(body, &mut blocks, None, &mut cx);
     let title = zip_text(&mut cx.zip, "meta.xml").and_then(|t| xml(&t).ok().and_then(|d| d.descendants().find(|n| is_el(*n, "title")).and_then(|n| n.text().map(|s| s.trim().to_string())))).unwrap_or_default();
-    Ok(Document { title, blocks, notes: cx.lost.into_notes() })
+    Ok(Document { title, blocks, landscape, notes: cx.lost.into_notes() })
 }
 
 fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style: Option<&str>, cx: &mut OdtCx) {
@@ -1710,7 +1732,8 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
                 s.link = attr(n, "href").filter(|h| !h.starts_with('#')).map(String::from);
                 odt_inline(n, &s, spans, images, cx);
             }
-            "s" => spans.push(style.span(&" ".repeat(attr(n, "c").and_then(|c| c.parse().ok()).unwrap_or(1)))),
+            // (at most 1000 at a time: the file says how many, and one that said trillions ended the program; reported privately)
+            "s" => spans.push(style.span(&" ".repeat(attr(n, "c").and_then(|c| c.parse().ok()).unwrap_or(1).min(1000)))),
             "tab" => spans.push(style.span("    ")),
             "line-break" => spans.push(Span::line_break()),
             "note" => cx.lost.footnotes = true,
@@ -1739,6 +1762,15 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
 mod tests {
     use super::*;
     use crate::doc::spans_text;
+
+    #[test]
+    fn a_picture_on_a_server_is_not_fetched() {
+        for src in ["\\\\server\\share\\a.png", "file:///\\\\server\\share\\a.png", "/\\server/share/a.png", "%5C%5Cserver%5Cshare%5Ca.png", "file://///server/share/a.png"] {
+            let mut lost = Lost::default();
+            assert!(load_picture(src, "", Some(Path::new("C:/none")), &mut lost).is_none());
+            assert_eq!((lost.remote_pictures, lost.pictures), (1, 0), "{src}");
+        }
+    }
 
     #[test]
     fn plain_text_keeps_lines_and_paragraphs() {

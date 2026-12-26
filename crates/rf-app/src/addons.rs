@@ -3,7 +3,7 @@
 //! folder, so its licence and its crashes stay apart.
 //!
 //! WHERE THEY COME FROM. The list is `addons.json` in rustyfiles' own repository: each add-on's version and, for each processor,
-//! the URL of its zip (a GitHub release of the add-on's repository) and that zip's SHA-256. A zip whose SHA-256 is not the listed one
+//! the URL of its release zip and that zip's SHA-256. A zip whose SHA-256 is not the listed one
 //! is not installed. Nothing is downloaded until the user clicks Install or Update.
 //!
 //! WHERE THEY GO. `<local data>\addons\<id>\<version>\` (local data: `%LOCALAPPDATA%\rustyfiles`, or the portable copy's own
@@ -66,6 +66,11 @@ pub struct AddonInfo {
     /// on disk for when there is no connection.
     #[serde(default)]
     pub screenshots: Vec<String>,
+    /// The argument its program is started with just before Remove (a community add-on: "--uninstall"), so it can undo what it put
+    /// outside its folder and end by itself. Notchi's sign-in entry pointed at the removed folder afterwards (Discord, 2026-12-21).
+    /// Without it nothing is started: an add-on that does not know the argument would only open.
+    #[serde(default)]
+    pub uninstall: Option<String>,
 }
 
 /// Who made an add-on or a theme, for the badge on its card.
@@ -116,6 +121,45 @@ impl AddonInfo {
     pub fn file(&self) -> Option<&FileRef> {
         self.files.get(arch())
     }
+
+    /// The systems the add-on has a build for, read from the names of its files (`x64` and `arm64` are Windows', the list's first
+    /// names; `macos-...` and `linux-...` the others'), in that order, each once. The store shows them on the add-on's row.
+    pub fn systems(&self) -> Vec<System> {
+        let mut out: Vec<System> = Vec::new();
+        for key in self.files.keys() {
+            let sys = if key.starts_with("macos") {
+                System::MacOs
+            } else if key.starts_with("linux") {
+                System::Linux
+            } else {
+                System::Windows
+            };
+            if !out.contains(&sys) {
+                out.push(sys);
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// A system an add-on runs on (`AddonInfo::systems`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum System {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl System {
+    /// Its name as the store shows it (a name, the same in every language).
+    pub fn name(self) -> &'static str {
+        match self {
+            System::Windows => "Windows",
+            System::MacOs => "macOS",
+            System::Linux => "Linux",
+        }
+    }
 }
 
 /// Where add-ons are installed: `rustyfiles-addons` BESIDE rustyfiles' own folder (`%LOCALAPPDATA%\rustyfiles-addons`).
@@ -157,10 +201,49 @@ fn old_root() -> Option<PathBuf> {
 /// The file in an add-on's folder that names its installed version.
 const INSTALLED: &str = "installed.json";
 
+/// The name beside the version folders that always leads to the installed one (a junction): a shortcut or a script of the user's
+/// own that points in there keeps working after an update (hypertask issue 42).
+const CURRENT: &str = "current";
+
+/// Turns [`CURRENT`] in the add-on's folder `dir` to `version`. Nothing goes wrong without it (a disk that knows no junctions).
+fn point_current(dir: &Path, version: &str) {
+    let (link, target) = (dir.join(CURRENT), dir.join(version));
+    if version.eq_ignore_ascii_case(CURRENT) || std::fs::read_link(&link).is_ok_and(|t| t == target) {
+        return;
+    }
+    #[cfg(windows)]
+    if let Err(e) = rf_win::junction::point(&link, &target) {
+        log::warn!("add-ons: {} does not lead to {version}: {e}", link.display());
+    }
+}
+
+/// [`CURRENT`] of every installed add-on. Blocking, small reads: off the interface thread. The portable copy has none: a junction
+/// holds a full path, and that folder travels.
+pub fn sync_current() {
+    if keeps_own_folder() {
+        return;
+    }
+    let Some(entries) = root().and_then(|r| std::fs::read_dir(r).ok()) else { return };
+    for id in entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()) {
+        if let (Some(i), Some(dir)) = (installed(&id), dir_of(&id)) {
+            point_current(&dir, &i.version);
+        }
+    }
+}
+
+/// The installed program of `id` by the path that stays the same: through [`CURRENT`].
+fn steady_program(id: &str) -> Option<PathBuf> {
+    Some(dir_of(id)?.join(CURRENT).join(installed(id)?.exe))
+}
+
 /// The add-ons that are programs of their own, with a window, and the name of their Start menu entry. Without one they were not
 /// found by a search in Start (Windows' or the Dock's), which reads the Start menu's shortcuts (2026-12-16). HyperDownload is not
 /// here: started on its own it has no window, its downloads show in rustyfiles.
-const IN_START: [(&str, &str); 2] = [("inalterm", "inalterm"), ("hypertask", "HyperTask")];
+const IN_START: [(&str, &str); 3] = [
+    ("inalterm", "inalterm"),
+    ("hypertask", "HyperTask"),
+    ("rustywallpaper", "RustyWallpaper"),
+];
 
 /// The user's Start menu programs folder.
 fn start_menu_dir() -> Option<PathBuf> {
@@ -209,16 +292,31 @@ pub fn add_desktop_link(id: &str) -> Result<(), String> {
 /// shortcuts where the user made one. Blocking (COM, a few small files): off the interface thread. A test copy and the portable
 /// copy leave the Start menu and the desktop alone.
 pub fn sync_start_entries() {
+    // (read without touching what the running copy compares its saves with; a file that cannot be read now: the entries wait)
+    if let Some(s) = crate::settings::Settings::load_readonly() {
+        sync_start_entries_with(s.addons_in_start);
+    }
+}
+
+/// [`sync_start_entries`] with the setting's value given (the switch turns it before the file is written): with `in_start` off the
+/// Start menu entries we made are taken out. The desktop's shortcuts, made only when asked for, are kept up either way.
+pub fn sync_start_entries_with(in_start: bool) {
     if keeps_own_folder() {
         return;
     }
     let start = start_menu_dir();
     for (id, name) in IN_START {
         let program = program(id);
+        let steady = steady_program(id);
         let places = [start.as_ref().map(|d| (d.join(format!("{name}.lnk")), true)), desktop_link(id).map(|l| (l, false))];
         for (link, create) in places.into_iter().flatten() {
             let existing = link.is_file().then(|| rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default());
-            match start_entry_action(existing.as_deref(), program.as_deref(), create, in_our_folders) {
+            // (one that goes through `current` is right after every update: the user's own)
+            if existing.is_some() && existing == steady {
+                continue;
+            }
+            let wanted = program.as_deref().filter(|_| in_start || !create);
+            match start_entry_action(existing.as_deref(), wanted, create, in_our_folders) {
                 Some(true) => {
                     if let Some(p) = &program
                         && let Err(e) = rf_win::shortcut::create(&link, p)
@@ -329,11 +427,24 @@ pub(crate) fn valid_version(v: &str) -> bool {
         && v.split('.').all(|part| !part.is_empty())
 }
 
+// The card and the launcher must agree even if installed.json names another
+// program or the helper is empty. Check the staged package the same way.
+fn program_file(dir: &Path, id: &str, exe: &str) -> bool {
+    if exe.contains(['/', '\\', ':']) {
+        return false;
+    }
+    let path = dir.join(exe);
+    if id == "hyperdrive" {
+        return exe.eq_ignore_ascii_case("rclone.exe") && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    }
+    path.is_file()
+}
+
 /// The version of `id` that is installed, if one is.
 pub fn installed(id: &str) -> Option<Installed> {
     let d = dir_of(id)?;
     let i: Installed = serde_json::from_slice(&std::fs::read(d.join(INSTALLED)).ok()?).ok()?;
-    (valid_version(&i.version) && !i.exe.contains(['/', '\\', ':']) && d.join(&i.version).join(&i.exe).is_file()).then_some(i)
+    (valid_version(&i.version) && program_file(&d.join(&i.version), id, &i.exe)).then_some(i)
 }
 
 /// Whether any add-on at all is installed (a folder with its `installed.json` in the add-ons' folder, or in the one they were kept
@@ -372,6 +483,37 @@ pub fn extension_version(id: &str) -> Option<String> {
     extension_version_in(extension_dir(id)?.parent()?)
 }
 
+fn replace_extension(
+    staging: &Path,
+    target: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let backup = target.with_file_name(".extension.old");
+    if backup.exists() {
+        if target.exists() {
+            return Err(format!("{} already exists; refusing to replace the current extension", backup.display()));
+        }
+        rename(&backup, target).map_err(|e| format!("could not restore {}: {e}", backup.display()))?;
+    }
+    let had_target = target.exists();
+    if had_target {
+        rename(target, &backup).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    if let Err(e) = rename(staging, target) {
+        if had_target {
+            return match rename(&backup, target) {
+                Ok(()) => Err(e.to_string()),
+                Err(restore) => Err(format!("install failed ({e}); restoring {} also failed ({restore})", backup.display())),
+            };
+        }
+        return Err(e.to_string());
+    }
+    if had_target {
+        let _ = std::fs::remove_dir_all(backup);
+    }
+    Ok(())
+}
+
 /// Brings `file` (the extension's zip), checks its SHA-256 and unpacks it into `dir`'s extension folder, in place of what was
 /// there. Gives the folder. A zip that is not the listed one, or that has no manifest.json at its top, changes nothing.
 fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
@@ -401,10 +543,10 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
         return Err("manifest.json is not at the top of the extension's zip".into());
     }
     let target = dir.join(EXTENSION_DIR);
-    if target.exists() {
-        std::fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if let Err(e) = replace_extension(&staging, &target, |from, to| std::fs::rename(from, to)) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
     }
-    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
     Ok(target)
 }
 
@@ -432,12 +574,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// again for the rest when it runs out ([`download`]).
 const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn agent() -> ureq::Agent {
-    agent_with(BODY_LIMIT)
-}
-
-fn agent_with(body_limit: std::time::Duration) -> ureq::Agent {
+/// The agent for a request to `url`. One that begins with https stays with it: a redirect to plain http is refused.
+fn agent_with(body_limit: std::time::Duration, url: &str) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
+        .https_only(url.starts_with("https://"))
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_recv_body(Some(body_limit))
         .http_status_as_error(false)
@@ -480,6 +620,7 @@ fn windows_proxy() -> Option<String> {
 
 /// The proxy address out of a `ProxyServer` value: the first entry that names a usable protocol, or the bare `host:port`
 /// that counts for every protocol.
+#[cfg(any(windows, test))]
 fn proxy_url(server: &str) -> Option<String> {
     for part in server.split(';') {
         let (protocol, address) = match part.trim().split_once('=') {
@@ -513,7 +654,7 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     if from.starts_with("http://") || from.starts_with("https://") {
-        let resp = agent().get(from).call().map_err(|e| e.to_string())?;
+        let resp = agent_with(BODY_LIMIT, from).get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
@@ -528,6 +669,91 @@ pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     }
 }
 
+/// How many stars an add-on's repository has and how often its release files were downloaded: the Add-ons page shows the two
+/// beside the add-on and sorts by them.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Stats {
+    pub stars: u64,
+    pub downloads: u64,
+}
+
+/// The `owner/name` of a GitHub repository's address; `None` for any other address (an add-on kept elsewhere has no numbers).
+/// Only the characters GitHub allows in a name pass, because the text goes into an address.
+pub(crate) fn github_repo(source: &str) -> Option<String> {
+    let rest = source.trim().strip_prefix("https://github.com/")?;
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (ok(owner) && ok(name)).then(|| format!("{owner}/{name}"))
+}
+
+/// The stars in GitHub's answer for a repository.
+fn stars_in(repo: &serde_json::Value) -> Option<u64> {
+    repo.get("stargazers_count")?.as_u64()
+}
+
+/// The downloads of every file of every release in one page of GitHub's list of releases.
+fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
+    let files = releases.as_array()?.iter().flat_map(|r| r.get("assets").and_then(|a| a.as_array()).into_iter().flatten());
+    Some(files.filter_map(|a| a.get("download_count")?.as_u64()).sum())
+}
+
+/// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
+fn github_json(path: &str) -> Result<serde_json::Value, String> {
+    let resp = agent_with(std::time::Duration::from_secs(20), "https://api.github.com/")
+        .get(format!("https://api.github.com/{path}"))
+        .header("User-Agent", concat!("rustyfiles/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?;
+    if resp.status().as_u16() != 200 {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let mut v = Vec::new();
+    resp.into_body().into_reader().take(8 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&v).map_err(|e| e.to_string())
+}
+
+/// The numbers of the repository at `source`, from GitHub (blocking: call it off the UI thread). GitHub answers a computer
+/// without an account sixty times an hour, and each add-on costs two questions (one more for every hundred releases), so the
+/// page keeps what it read ([`keep_stats`]) and asks again only now and then.
+pub fn fetch_stats(source: &str) -> Result<Stats, String> {
+    let repo = github_repo(source).ok_or("not a GitHub repository")?;
+    let stars = stars_in(&github_json(&format!("repos/{repo}"))?).ok_or("no star count in the answer")?;
+    let mut downloads = 0;
+    for page in 1..=5 {
+        let list = github_json(&format!("repos/{repo}/releases?per_page=100&page={page}"))?;
+        downloads += downloads_in(&list).ok_or("no release list in the answer")?;
+        if list.as_array().map_or(0, Vec::len) < 100 {
+            break;
+        }
+    }
+    Ok(Stats { stars, downloads })
+}
+
+/// The numbers read last, by add-on id, and how old that reading is: kept beside the add-ons, so the page shows them at once and
+/// with no connection.
+pub fn kept_stats() -> (std::collections::HashMap<String, Stats>, Option<std::time::Duration>) {
+    let Some(path) = root().map(|r| r.join(STATS)) else { return Default::default() };
+    let kept = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let age = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).map(|t| t.elapsed().unwrap_or_default());
+    (kept, age)
+}
+
+/// Keeps the numbers for [`kept_stats`].
+pub fn keep_stats(stats: &std::collections::HashMap<String, Stats>) {
+    let Some(dir) = root() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(STATS), serde_json::to_vec(stats).unwrap_or_default());
+}
+
+/// The file of [`kept_stats`] in the add-ons' folder.
+const STATS: &str = "stats.json";
+
 /// Where a download is written: the file, the hash of what is in it and how much that is.
 struct Sink<'a> {
     out: std::fs::File,
@@ -538,6 +764,9 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.done + bytes.len() as u64 > DOWNLOAD_MAX {
+            return Err("the file is too large".into());
+        }
         std::io::Write::write_all(&mut self.out, bytes).map_err(|e| e.to_string())?;
         self.hash.update(bytes);
         self.done += bytes.len() as u64;
@@ -563,11 +792,19 @@ enum Got {
     Cut(String),
 }
 
+/// The most an add-on's download may write. (The list's own size of a file is only what the progress shows.)
+const DOWNLOAD_MAX: u64 = 2 << 30;
+
+/// Whether a `Content-Range` value ("bytes 100-199/200") starts at the byte `from`.
+fn starts_at(range: &str, from: u64) -> bool {
+    range.trim().strip_prefix("bytes ").and_then(|r| r.trim_start().split('-').next()?.parse::<u64>().ok()) == Some(from)
+}
+
 /// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
 /// from where it stopped.
 fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
     let from = sink.done;
-    let mut req = agent_with(body_limit).get(url);
+    let mut req = agent_with(body_limit, url).get(url);
     if from > 0 {
         req = req.header("Range", format!("bytes={from}-"));
     }
@@ -576,7 +813,13 @@ fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled:
         Err(e) => return Ok(Got::Cut(e.to_string())),
     };
     match (resp.status().as_u16(), from) {
-        (200, 0) | (206, _) => {}
+        (200, 0) => {}
+        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_none_or(|v| starts_at(v, from)) => {}
+        // (another part than the one asked for: all of it again)
+        (206, _) => {
+            sink.restart()?;
+            return Ok(Got::Cut("the server sent another part of the file".into()));
+        }
         (200, _) => sink.restart()?,
         (status, _) => return Err(format!("HTTP {status}")),
     }
@@ -650,6 +893,22 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
     Ok(sink.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+// hyperdrive comes in two shapes: gelenmedya/hyperdrive's own release carries rclone's build at the zip's top as rclone.exe, and
+// rclone.org's upstream zip keeps it in a versioned folder. addons.json is read live by every released version, and 1.3.4-beta.2
+// knows only the upstream shape, so the list keeps pointing at that one until it can say which versions a file needs; this side
+// takes both. Every other add-on's program is named after it, at the top.
+fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathBuf, String) {
+    if id == "hyperdrive" {
+        if staging.join("rclone.exe").is_file() {
+            return (staging.to_owned(), "rclone.exe".into());
+        }
+        let cpu = if arch == "x64" { "amd64" } else { arch };
+        (staging.join(format!("rclone-v{version}-windows-{cpu}")), "rclone.exe".into())
+    } else {
+        (staging.to_owned(), format!("{id}.exe"))
+    }
+}
+
 /// Installs (or updates to) `info`'s version for this machine: download, SHA-256 check, unpack beside any older version, switch
 /// `installed.json`, remove the older versions. Blocking.
 pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn() -> bool) -> Result<Installed, String> {
@@ -684,22 +943,31 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.to_string());
     }
-    let exe = format!("{}.exe", info.id);
-    if !staging.join(&exe).is_file() {
+    let (package, exe) = package_layout(&staging, &info.id, &info.version, arch());
+    if !program_file(&package, &info.id, &exe) {
         let _ = std::fs::remove_dir_all(&staging);
+        if info.id == "hyperdrive" {
+            return Err(crate::t!("hyperdrive paketinde rclone.exe eksik veya boş.").into());
+        }
         return Err(format!("{exe} is not in the zip"));
     }
     let target = dir.join(&info.version);
     let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    std::fs::rename(&package, &target).map_err(|e| e.to_string())?;
+    if package != staging {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
     let now = Installed { version: info.version.clone(), exe };
     std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
+    if !keeps_own_folder() {
+        point_current(&dir, &now.version);
+    }
     // the older versions (one still running keeps its files until it ends: what cannot be removed now is left)
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            // (the browser extension's folder is no version: it stays where the browser knows it)
-            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && !n.starts_with('.') {
+            // (the browser extension's folder is no version: it stays where the browser knows it, and so does `current`)
+            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && n != CURRENT && !n.starts_with('.') {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -733,8 +1001,188 @@ pub fn remove(id: &str) -> Result<(), String> {
 /// Bumped when an add-on was installed, updated or removed: what shows an add-on's place (the sidebar's HyperDownload row) looks again.
 pub static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// ---------------------------------------------------------------- hypersnip's own settings
+
+/// hypersnip's settings file: `HYPERSNIP_CONFIG_DIR` (its test copies) or `%APPDATA%\hypersnip`, as hypersnip itself reads it.
+fn hypersnip_settings_file() -> Option<PathBuf> {
+    let dir = match std::env::var_os("HYPERSNIP_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("APPDATA")?).join("hypersnip"),
+    };
+    Some(dir.join("settings.toml"))
+}
+
+/// Whether hypersnip shows its drawing tools after a region is chosen: its setting `instant` turned around (copied as soon as it is
+/// drawn when true). A missing file or key is hypersnip's default: the tools. Pure.
+pub fn hypersnip_tools_of(text: &str) -> bool {
+    !text.parse::<toml::Table>().ok().and_then(|t| t.get("instant").and_then(|v| v.as_bool())).unwrap_or(false)
+}
+
+/// `text` (hypersnip's settings file) with the drawing tools on or off; every other key stays as it was. A file that does not read
+/// as TOML is not written over. Pure.
+pub fn with_hypersnip_tools(text: &str, on: bool) -> Result<String, String> {
+    let mut t: toml::Table = if text.trim().is_empty() { toml::Table::new() } else { text.parse().map_err(|e: toml::de::Error| e.to_string())? };
+    t.insert("instant".into(), (!on).into());
+    Ok(t.to_string())
+}
+
+/// Reads hypersnip's setting (blocking: off the interface thread).
+pub fn hypersnip_tools() -> bool {
+    hypersnip_settings_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| hypersnip_tools_of(&t)).unwrap_or(true)
+}
+
+/// Writes hypersnip's setting (blocking). hypersnip reads its file again when a snip starts and when its settings window opens.
+pub fn set_hypersnip_tools(on: bool) -> Result<(), String> {
+    let file = hypersnip_settings_file().ok_or("no settings folder for hypersnip")?;
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let text = with_hypersnip_tools(&old, on)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = file.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod hypersnip_tests {
+    use super::*;
+
+    #[test]
+    fn hypersnip_s_tools_are_its_instant_setting_turned_around() {
+        assert!(hypersnip_tools_of(""), "no file: the tools, hypersnip's default");
+        assert!(!hypersnip_tools_of("instant = true"));
+        assert!(hypersnip_tools_of("instant = false\nformat = \"png\""));
+        assert!(hypersnip_tools_of("not toml ["), "a broken file is the default");
+    }
+
+    #[test]
+    fn writing_the_tools_keeps_the_other_settings() {
+        let t = with_hypersnip_tools("format = \"jpeg\"\nquality = 72\ninstant = false\n", false).unwrap();
+        assert!(!hypersnip_tools_of(&t));
+        let table: toml::Table = t.parse().unwrap();
+        assert_eq!(table["format"].as_str(), Some("jpeg"));
+        assert_eq!(table["quality"].as_integer(), Some(72));
+        assert!(hypersnip_tools_of(&with_hypersnip_tools("", true).unwrap()));
+        assert!(with_hypersnip_tools("not toml [", true).is_err(), "a file that does not read is not written over");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// The real list and one real release file (GitHub sends that one on to another host). Needs the network.
+    #[test]
+    #[ignore = "downloads from the network"]
+    fn the_real_list_and_a_release_file_arrive() {
+        let list = super::fetch_manifest().unwrap();
+        let file = list.addons.iter().filter_map(|a| a.file()).filter(|f| f.size > 0).min_by_key(|f| f.size).unwrap();
+        let to = std::env::temp_dir().join(format!("rf-addon-live-{}.zip", std::process::id()));
+        let sha = super::download(&file.url, &to, file.size, &|_| {}, &|| false).unwrap();
+        let _ = std::fs::remove_file(&to);
+        assert!(sha.eq_ignore_ascii_case(&file.sha256), "{}", file.url);
+    }
+
+    #[test]
+    fn a_part_of_a_file_is_taken_only_where_it_was_asked_for() {
+        assert!(super::starts_at("bytes 100-199/200", 100));
+        assert!(super::starts_at("bytes 0-9/*", 0));
+        for bad in ["bytes 0-199/200", "bytes */200", "100-199/200", ""] {
+            assert!(!super::starts_at(bad, 100), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_addons_agent_builds_with_platform_certificates() {
+        // Without ureq's platform-verifier feature this panics: Linux opened Add-ons with no response.
+        drop(super::agent_with(std::time::Duration::from_secs(1), "https://"));
+    }
+
+    #[test]
+    fn an_addons_systems_come_from_the_names_of_its_files() {
+        let parse = |files: &str| -> super::AddonInfo {
+            serde_json::from_str(&format!(r#"{{"id":"a","name":"A","version":"1","license":"MIT","source":"","files":{{{files}}}}}"#)).unwrap()
+        };
+        let f = r#"{"url":"u","sha256":"s"}"#;
+        use super::System::*;
+        assert_eq!(parse(&format!(r#""x64":{f},"arm64":{f}"#)).systems(), [Windows]);
+        assert_eq!(parse(&format!(r#""macos-x64":{f},"x64":{f},"macos-arm64":{f},"arm64":{f}"#)).systems(), [Windows, MacOs]);
+        assert_eq!(parse(&format!(r#""linux-x64":{f},"macos-arm64":{f}"#)).systems(), [MacOs, Linux]);
+        assert!(parse("").systems().is_empty());
+    }
+
+    #[test]
+    fn only_a_github_repository_address_is_asked_for_numbers() {
+        assert_eq!(super::github_repo("https://github.com/gelenmedya/hyperdownload").as_deref(), Some("gelenmedya/hyperdownload"));
+        assert_eq!(super::github_repo("https://github.com/MertBak/battray/").as_deref(), Some("MertBak/battray"));
+        assert_eq!(super::github_repo("https://github.com/a/b.git").as_deref(), Some("a/b"));
+        assert_eq!(super::github_repo(""), None, "our first add-ons' tests have no source");
+        assert_eq!(super::github_repo("https://gitlab.com/a/b"), None);
+        assert_eq!(super::github_repo("https://github.com/a"), None);
+        assert_eq!(super::github_repo("https://github.com/a/b/tree/main"), None);
+        assert_eq!(super::github_repo("https://github.com/a/b?x=1"), None, "nothing but a name goes into the API's address");
+        assert_eq!(super::github_repo("https://github.com/a/.."), None);
+    }
+
+    #[test]
+    fn stars_and_downloads_are_read_from_githubs_answers() {
+        let repo = serde_json::json!({"full_name": "a/b", "stargazers_count": 77});
+        assert_eq!(super::stars_in(&repo), Some(77));
+        assert_eq!(super::stars_in(&serde_json::json!({"message": "API rate limit exceeded"})), None);
+        let releases = serde_json::json!([
+            {"tag_name": "v2", "assets": [{"name": "x64.zip", "download_count": 100}, {"name": "arm64.zip", "download_count": 20}]},
+            {"tag_name": "v1", "assets": [{"name": "x64.zip", "download_count": 3}]},
+            {"tag_name": "v0", "assets": []},
+        ]);
+        assert_eq!(super::downloads_in(&releases), Some(123), "every file of every release");
+        assert_eq!(super::downloads_in(&serde_json::json!([])), Some(0), "no release yet");
+        assert_eq!(super::downloads_in(&serde_json::json!({"message": "Not Found"})), None, "an error is not a count of zero");
+    }
+
+    #[test]
+    fn a_start_menu_entry_names_each_windowed_add_on_once() {
+        assert!(
+            super::IN_START.contains(&("rustywallpaper", "RustyWallpaper")),
+            "installing RustyWallpaper from the add-ons page leaves a Start menu shortcut"
+        );
+        for (i, (id, name)) in super::IN_START.iter().enumerate() {
+            assert!(!super::IN_START[i + 1..].iter().any(|(o, _)| o == id), "duplicate id {id}");
+            assert!(
+                !super::IN_START[i + 1..].iter().any(|(_, n)| n.eq_ignore_ascii_case(name)),
+                "two add-ons would rewrite one shortcut: {name}"
+            );
+        }
+    }
+
+    /// hypertask issue 42: a shortcut of the user's own through `current` opens the new version after an update, and removing the
+    /// add-on's folder does not reach through the link.
+    #[cfg(windows)]
+    #[test]
+    fn current_leads_to_the_installed_version_and_goes_with_the_folder() {
+        let root = std::env::temp_dir().join(format!("rf-addons-current-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("hypertask");
+        for v in ["2.0.0", "2.1.0"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            std::fs::write(dir.join(v).join("hypertask.exe"), v).unwrap();
+        }
+        let steady = dir.join(super::CURRENT).join("hypertask.exe");
+        for v in ["2.0.0", "2.1.0", "2.1.0"] {
+            super::point_current(&dir, v);
+            assert_eq!(std::fs::read_to_string(&steady).unwrap(), v);
+        }
+        // (an update removes the older version's folder; the link stays right)
+        std::fs::remove_dir_all(dir.join("2.0.0")).unwrap();
+        assert_eq!(std::fs::read_to_string(&steady).unwrap(), "2.1.0");
+        // a link out of the folder is removed as a link
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), "a").unwrap();
+        rf_win::junction::point(&dir.join(super::CURRENT), &outside).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists() && outside.join("a.txt").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_start_entry_follows_the_add_on_and_leaves_other_shortcuts_alone() {
         use std::path::Path;
@@ -761,7 +1209,7 @@ mod tests {
         std::fs::create_dir_all(root.join("hypertask")).unwrap();
         assert!(!super::holds_an_addon(&root), "a folder without its installed file is no add-on");
         std::fs::write(root.join("hypertask").join(super::INSTALLED), b"{}").unwrap();
-        assert!(super::holds_an_addon(&root), "HyperTask alone is enough: not only HyperDownload");
+        assert!(super::holds_an_addon(&root), "HyperTask alone is enough: not only hyperdownload");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -871,6 +1319,22 @@ mod tests {
     }
 
     #[test]
+    fn hyperdrive_takes_both_its_own_and_the_upstream_zip_layout() {
+        let root = std::path::Path::new("staging-that-does-not-exist");
+        for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
+            let (dir, exe) = super::package_layout(root, "hyperdrive", "1.76.1", arch);
+            assert_eq!(dir, root.join(format!("rclone-v1.76.1-windows-{cpu}")));
+            assert_eq!(exe, "rclone.exe");
+        }
+        let tmp = std::env::temp_dir().join(format!("rf-hd-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("rclone.exe"), b"MZ").unwrap();
+        assert_eq!(super::package_layout(&tmp, "hyperdrive", "0.1.0", "x64"), (tmp.clone(), "rclone.exe".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(super::package_layout(root, "demo", "1", "x64"), (root.to_owned(), "demo.exe".into()));
+    }
+
+    #[test]
     fn versions_compare_as_numbers() {
         assert!(newer("0.10.0", "0.9.9"));
         assert!(newer("1.0.0", "0.99.0"));
@@ -954,6 +1418,52 @@ mod tests {
         assert!(unpack_extension(&dir, &wrong, &|| false).is_err());
         assert_eq!(extension_version_in(&dir).as_deref(), Some("0.2.0"));
         assert!(!dir.join(".extension.zip").exists() && !dir.join(".extension.tmp").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_extension_replacement_restores_the_previous_folder() {
+        let base = scratch_file("extension-rollback");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("extension");
+        let staging = base.join(".extension.tmp");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("manifest.json"), b"old version").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("manifest.json"), b"new version").unwrap();
+
+        let mut renames = 0;
+        let result = replace_extension(&staging, &target, |from, to| {
+            renames += 1;
+            if renames == 2 {
+                Err(std::io::Error::other("simulated install rename failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(target.join("manifest.json")).unwrap(), b"old version");
+        assert!(!base.join(".extension.old").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_previous_interrupted_extension_replacement_is_recovered_before_updating() {
+        let base = scratch_file("extension-recover");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("extension");
+        let backup = base.join(".extension.old");
+        let staging = base.join(".extension.tmp");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("manifest.json"), b"old version").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("manifest.json"), b"new version").unwrap();
+
+        replace_extension(&staging, &target, |from, to| std::fs::rename(from, to)).unwrap();
+
+        assert_eq!(std::fs::read(target.join("manifest.json")).unwrap(), b"new version");
+        assert!(!backup.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1048,6 +1558,9 @@ mod tests {
         // a list from a later version with fields this one does not know is still read
         let later: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","new":1}],"more":true}"#).unwrap();
         assert!(later.addons[0].file().is_none());
+        assert_eq!(a.uninstall, None);
+        let undo: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","uninstall":"--uninstall"}]}"#).unwrap();
+        assert_eq!(undo.addons[0].uninstall.as_deref(), Some("--uninstall"));
     }
 
     #[test]
@@ -1064,7 +1577,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new() };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");
@@ -1080,9 +1593,50 @@ mod tests {
         assert!(!root().unwrap().join("demo").join("0.1.0").exists());
         remove("demo").unwrap();
         assert!(installed("demo").is_none());
+        // Share the isolated settings folder so two tests never race to set the environment.
+        try_hyperdrive_package(&tmp);
         unsafe { std::env::remove_var("RUSTYFILES_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    fn try_hyperdrive_package(tmp: &Path) {
+        let config = tmp.join("cfg/rclone/rclone.conf");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"[work]\ntype = memory\n").unwrap();
+        let list: Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
+        let mut info = list.addons.into_iter().find(|i| i.id == "hyperdrive").unwrap();
+        let folder = tmp.join("hyperdrive-package");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("rclone.exe"), b"MZ sample").unwrap();
+        std::fs::write(folder.join("README.txt"), b"sample").unwrap();
+        let zip = tmp.join("hyperdrive.zip");
+        let files: Vec<PathBuf> = ["rclone.exe", "README.txt"].iter().map(|n| folder.join(n)).collect();
+        rf_archive::compress(&files, &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        let file = info.files.get_mut(arch()).unwrap();
+        file.url = zip.display().to_string();
+        file.size = bytes.len() as u64;
+        file.sha256 = sha_of(&bytes);
+        let first = install(&info, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(first.exe, "rclone.exe");
+        let exe = root().unwrap().join("hyperdrive").join(&first.version).join("rclone.exe");
+        assert_eq!(program("hyperdrive").as_ref(), Some(&exe));
+        assert!(exe.with_file_name("README.txt").is_file());
+        assert!(!program_file(exe.parent().unwrap(), "hyperdrive", "README.txt"));
+
+        info.version = "99.0.0".into();
+        std::fs::write(&zip, b"bad download").unwrap();
+        assert!(install(&info, &|_, _| {}, &|| false).unwrap_err().contains("SHA-256"));
+        assert_eq!(program("hyperdrive").as_ref(), Some(&exe));
+        assert_eq!(installed("hyperdrive"), Some(first));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ sample");
+        std::fs::write(&exe, b"").unwrap();
+        assert!(installed("hyperdrive").is_none());
+        remove("hyperdrive").unwrap();
+        assert!(!exe.exists());
+        assert_eq!(std::fs::read(config).unwrap(), b"[work]\ntype = memory\n");
+    }
+
     /// The store's opened row: a list may say what an add-on is, how it is used and show pictures of it; an older list says none.
     #[test]
     fn the_list_can_describe_an_add_on_and_an_older_list_still_reads() {

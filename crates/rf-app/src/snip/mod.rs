@@ -5,8 +5,10 @@
 //! HOW TO START IT
 //! * Win+Shift+S, through the key layer (`shell/keylayer.rs`), only while Explorer is not the shell;
 //! * the "Ekran alıntısı" button of the dock's control centre;
-//! * `rustyfiles.exe --snip`: a process of its own that does only this and ends when it is over ([`run_standalone`]); it does not
-//!   forward to a running rustyfiles and needs neither the dock nor the key layer.
+//! * `rustyfiles.exe --snip`: the running dock, or the running rustyfiles without a dock, is asked for the snip and the new process
+//!   ends at once ([`hand_over`], issue 2810).
+//!   With none running it is a process of its own that does only this and ends when it is over ([`run_standalone`]); it needs neither
+//!   the dock nor the key layer.
 //!
 //! WHAT RUNS WHEN. Nothing exists until a snip is asked for: no thread, no hook, no window, no memory. A snip is: one thread takes the
 //! picture of every monitor (`BitBlt`, tens of milliseconds) and ends; the pictures live inside the textures the overlays draw (once:
@@ -43,7 +45,7 @@ mod toolbar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::geom::Rect;
 use rf_win::desktop::monitors::MonitorInfo;
 use rf_win::snip::capture::Captured;
@@ -100,11 +102,16 @@ struct NoticeHost {
 
 impl Global for NoticeHost {}
 
+/// Whether anything of a snip is going on in this process: a picture being taken, the overlay, a copy being made, the notice. The main
+/// app asks it when a window closes: in the notification area the overlay's windows are the only ones, and the first of them to
+/// close would take the others and the notice with it as left-overs of the last window (`last_window::settle`).
+pub fn going_on(cx: &App) -> bool {
+    !plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
+}
+
 /// A snip is over; a `--snip` process has nothing more to do when nothing of it is left.
 fn ended(cx: &mut App) {
-    if STANDALONE.load(Ordering::Relaxed)
-        && plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
-    {
+    if STANDALONE.load(Ordering::Relaxed) && !going_on(cx) {
         cx.quit();
     }
 }
@@ -120,12 +127,70 @@ fn work_end(cx: &mut App) {
     ended(cx);
 }
 
+/// `--snip` while rustyfiles runs (issue 2810): the running one is asked for the snip over its pipe and this process ends, so a snip
+/// from a hotkey tool comes as fast as from the dock's own button (a new process has the program, its settings and the graphics
+/// devices to load first). False when nobody answers (none runs, or it runs as administrator and this one does not): this process
+/// takes the snip itself, as before. Called before anything else of the start-up.
+pub fn hand_over() -> bool {
+    // (a copy started for a test never hands over)
+    if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() {
+        return false;
+    }
+    // the dock first: its own panels stay open while a snip of its own is up, so they can be in the picture (see `active`); then the
+    // main app, which may have no window at all (the notification area)
+    use rf_win::single_instance::{instance_name, send_to};
+    send_to(crate::dock::control::APP, ARG) || send_to(&instance_name(), ARG)
+}
+
 /// `--snip`: the process is only this. Called once the application runs.
 pub fn run_standalone(cx: &mut App) {
     STANDALONE.store(true, Ordering::Relaxed);
-    start(cx);
+    // (the hand-over to HyperSnip is decided here and now: this process has nothing else to do, and `start`'s hand-over runs on a task
+    // that `ended` below would not wait for, so the process ended before HyperSnip was started)
+    if cx.try_global::<Settings>().is_some_and(|s| s.hypersnip_snip) && hand_to_hypersnip() {
+        cx.quit();
+        return;
+    }
+    start_own(cx);
     // (nothing started: nothing to wait for)
     ended(cx);
+}
+
+/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell).
+///
+/// WHY: the layer's hook runs without administrator rights, and Windows does not give such a hook the keys pressed while a program
+/// running as administrator is in front (UIPI). With Explorer the shell that only meant Windows' own snipping tool answered; with no
+/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. A hotkey registered with Windows is answered whatever
+/// is in front. The two never both fire: when the hook sees the chord it swallows the S, and Windows never matches the hotkey.
+/// Registering waits for the hotkey thread's answer, so it is done off the interface thread.
+pub fn set_backup_hotkey(on: bool, cx: &mut App) {
+    static WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let want = if on { 2 } else { 1 };
+    if WANT.swap(want, std::sync::atomic::Ordering::Relaxed) == want {
+        return;
+    }
+    if on {
+        static ROUTED: std::sync::Once = std::sync::Once::new();
+        ROUTED.call_once(|| {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+            rf_win::hotkey::set_third_handler(move || {
+                let _ = tx.unbounded_send(());
+            });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while rx.next().await.is_some() {
+                    log::info!("win+shift+s: the registered hotkey answered (the keyboard hook did not see the chord)");
+                    cx.update(start);
+                }
+            })
+            .detach();
+        });
+    }
+    let _ = std::thread::Builder::new().name("snip-hotkey".into()).spawn(move || {
+        if let Err(e) = rf_win::hotkey::set_third(on.then_some("win-shift-s")) {
+            log::warn!("win+shift+s could not be registered as a hotkey: {e:?}");
+        }
+    });
 }
 
 /// Starts a snip after `wait` (the control centre's button: its panel is put away first, so that it is not in the picture).
@@ -137,9 +202,59 @@ pub fn start_after(wait: Duration, cx: &mut App) {
     .detach();
 }
 
-/// Starts a snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the snip
-/// begins again; nothing is done while a picture is being taken or a copy is being made.
+/// A snip is being handed to HyperSnip (its program is being looked for and started): a second press meanwhile is not a second
+/// hand-over.
+static HANDING: AtomicBool = AtomicBool::new(false);
+
+/// HyperSnip's id in `addons.json`.
+pub const HYPERSNIP_ADDON: &str = "hypersnip";
+
+/// Starts a snip. With the HyperSnip add-on installed (and its switch on, as it is once installed) the snip is HyperSnip's: Win+Shift+S,
+/// the control centre's button and `--snip` all start `hypersnip.exe --snip`, which asks a running HyperSnip or takes one snip itself.
+/// Looking for the program and starting it happen off the interface thread; if either fails the built-in snip runs as before, so the
+/// keys never do nothing.
 pub fn start(cx: &mut App) {
+    let wanted = cx.try_global::<Settings>().is_some_and(|s| s.hypersnip_snip);
+    if !wanted {
+        return start_own(cx);
+    }
+    if HANDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let handed = cx.background_executor().spawn(async { hand_to_hypersnip() }).await;
+        cx.update(|cx| {
+            HANDING.store(false, Ordering::Relaxed);
+            if !handed {
+                start_own(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Starts `hypersnip.exe --snip` when the add-on is installed; false when it is not, or did not start.
+fn hand_to_hypersnip() -> bool {
+    let Some(exe) = crate::addons::program(HYPERSNIP_ADDON) else {
+        // (a warning, not a note: the switch is on, so the user expects HyperSnip, and the log must say why the built-in came)
+        log::warn!("snip: HyperSnip is not installed where rustyfiles looks ({:?}), the built-in snip runs", crate::addons::root());
+        return false;
+    };
+    match std::process::Command::new(&exe).arg("--snip").spawn() {
+        Ok(_) => {
+            log::info!("snip: handed to HyperSnip");
+            true
+        }
+        Err(e) => {
+            log::warn!("snip: HyperSnip did not start ({e}), the built-in snip runs");
+            false
+        }
+    }
+}
+
+/// The built-in snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the
+/// snip begins again; nothing is done while a picture is being taken or a copy is being made.
+fn start_own(cx: &mut App) {
     let had_session = close_session(cx).is_some();
     if busy_for_start(cx) {
         log::info!("snip: one is already going on");
@@ -399,18 +514,9 @@ pub fn cancel(cx: &mut App) {
     }
 }
 
-/// The typeface the snip's windows write in: the one chosen in Settings (as the file manager's windows do), else the component
-/// theme's. In the Dock's process that theme is the Dock's own (Segoe UI Variable), so the setting is read first (2026-12-15: "the
-/// snip does not have rustyfiles' chosen font").
+/// Even in the dock process a snip uses the chosen family, independent of Start's search field.
 pub(crate) fn ui_font(cx: &App) -> gpui::SharedString {
-    cx.try_global::<Settings>()
-        .and_then(|s| s.font.clone())
-        .map(|f| {
-            // (the built-in Inal Sans is loaded only where it is asked for; this process may not have applied the app's theme)
-            crate::ui_font::prepare(&f, cx);
-            f.into()
-        })
-        .unwrap_or_else(|| gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+    cx.global::<rf_ui::Theme>().font_family.clone()
 }
 
 /// The user took `region` (device px of the virtual screen): the overlay goes away at once and the rest happens on a thread.
@@ -502,14 +608,17 @@ fn close_notice(cx: &mut App) {
 
 /// The Settings page's card for the one setting.
 pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     vec![
-        crate::settings_view::section(p, t!("Ekran alıntısı")),
+        crate::settings_view::section(p, t!("Ekran alıntısı (rustyfiles'ın kendi)")),
+        // (when the key starts it, once for the group, not inside the first card's line: keylayer.rs `combos_wanted` takes
+        // Win+Shift+S only in shell mode, design 2.4, F8)
+        crate::settings_spec::note_line(p, t!("Win+Shift+S onu yalnızca rustyfiles Windows kabuğuyken başlatır; öbür durumda denetim merkezindeki düğmeyi ya da rustyfiles.exe --snip'i kullanın."), false).into_any_element(),
         crate::settings_view::card(
             p,
             L::Scissors,
             t!("Her alıntıyı Resimler içindeki Ekran Görüntüleri klasörüne kaydet"),
-            Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir. Ekran alıntısı Explorer çalışmıyorken Win+Shift+S ile (Windows tuşu anahtarı açıkken), Dock'un denetim merkezindeki düğmeyle ya da rustyfiles.exe --snip ile başlar.")),
+            Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir.")),
             crate::settings_view::sw("snip-autosave", p, s.snip_autosave, |s, v| s.snip_autosave = v),
         ),
         crate::settings_view::card(

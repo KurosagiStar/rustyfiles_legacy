@@ -135,7 +135,7 @@ pub struct Layout {
     /// Present icons in the overflow panel: the ones the user hid and the ones that did not fit, in the user's order.
     pub overflow: Vec<usize>,
     /// There is a chevron while the overflow panel holds something: an icon that did not fit the strip's room, or one the user hid. With
-    /// every icon on the strip and none hidden there is no chevron: nothing waits behind it. (An icon on the strip is hidden by dropping
+    /// every icon on the strip there is no chevron: nothing waits behind it. (An icon on the strip is hidden by dropping
     /// it on the chevron, so the panel always has a place to open when it holds anything.)
     pub chevron: bool,
 }
@@ -155,16 +155,21 @@ impl Layout {
 
 /// The strip for the present icons `all` (indexes, in the user's order), of which `hidden[i]` were hidden by the user, in a block at most
 /// `limit` logical px wide. The icons that do not fit are the LAST of the strip. The chevron stands when the overflow panel holds
-/// something: an icon that did not fit, or one the user hid. With every icon on the strip and none hidden (an [`UNCAPPED`] limit shows
-/// them all) there is no chevron: nothing waits behind it.
+/// something: an icon that did not fit, or one the user hid. An [`UNCAPPED`] limit is the all icons switch: every present icon stands
+/// in the strip even one that was never placed there and nothing waits in the panel so there is no chevron.
 pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
     if all.is_empty() {
         return Layout::default();
     }
     let is_hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
     let cap = capacity(limit);
-    let visible: Vec<usize> = all.iter().copied().filter(|&i| !is_hidden(i)).take(cap).collect();
-    let overflow: Vec<usize> = all.iter().copied().filter(|&i| is_hidden(i) || !visible.contains(&i)).collect();
+    let show_all = limit.is_infinite();
+    let visible: Vec<usize> = all.iter().copied().filter(|&i| show_all || !is_hidden(i)).take(cap).collect();
+    let overflow: Vec<usize> = if show_all {
+        Vec::new()
+    } else {
+        all.iter().copied().filter(|&i| is_hidden(i) || !visible.contains(&i)).collect()
+    };
     let chevron = !overflow.is_empty();
     Layout { visible, overflow, chevron }
 }
@@ -200,6 +205,8 @@ pub enum DropTarget {
     Island,
     /// On the open overflow panel: into the overflow.
     Overflow,
+    /// In the open overflow panel, before cell `n` (`n` equal to the shown count: at the end, issue 2483).
+    OverflowAt(usize),
     /// Nowhere: the icon stays where it was.
     Nowhere,
 }
@@ -289,8 +296,23 @@ pub fn drop_move(visible: &[usize], icon: usize, in_overflow: bool, target: Drop
             Some((Dest::Strip, if cap > 0 { at.min(cap - 1) } else { at }))
         }
         DropTarget::Chevron | DropTarget::Overflow => Some((Dest::Hidden, usize::MAX)),
-        DropTarget::Island | DropTarget::Nowhere => None,
+        DropTarget::OverflowAt(_) | DropTarget::Island | DropTarget::Nowhere => None,
     }
+}
+
+/// Like [`drop_move`], but also knows the icons currently in the overflow panel so [`DropTarget::OverflowAt`] can reorder icons inside
+/// the panel or insert an icon from the strip at the chosen slot (issue 2483).
+pub fn drop_move_in(visible: &[usize], overflow: &[usize], icon: usize, target: DropTarget, cap: usize) -> Option<(Dest, usize)> {
+    if let DropTarget::OverflowAt(raw) = target {
+        return match overflow.iter().position(|&o| o == icon) {
+            Some(src) => {
+                let at = reorder_index(Some(src), raw);
+                (at != src).then_some((Dest::Hidden, at))
+            }
+            None => Some((Dest::Hidden, raw)),
+        };
+    }
+    drop_move(visible, icon, overflow.contains(&icon), target, cap)
 }
 
 // ---------------------------------------------------------------- the overflow panel
@@ -484,6 +506,24 @@ pub fn ovf_cell_in(count: usize, i: usize, limits: OvfLimits) -> [f32; 4] {
     // (a cell stays a square; in a panel made wider than its cells each stands in the middle of its column's share)
     let slot = limits.slot(cols);
     [OVF_PAD + (i % cols) as f32 * slot + (slot - OVF_CELL) / 2.0, OVF_PAD + (i / cols) as f32 * OVF_CELL, OVF_CELL, OVF_CELL]
+}
+
+/// The gap in the overflow panel's grid under `cursor` (device px, screen coordinates): `0..=shown`, before cell `n` (or after the last
+/// cell when equal to `shown`, issue 2483). Uses the same column width (`limits.slot`) and row height (`OVF_CELL`) as [`ovf_cell_in`].
+pub fn ovf_drop_slot(rect: Rect, scale: f32, total: usize, limits: OvfLimits, cursor: (i32, i32)) -> usize {
+    let g = ovf_grid(total, limits);
+    if g.shown == 0 || g.cols == 0 || g.rows == 0 {
+        return 0;
+    }
+    let s = scale.max(0.5);
+    let lx = (cursor.0 - rect.left) as f32 / s;
+    let ly = (cursor.1 - rect.top) as f32 / s;
+    let slot = limits.slot(g.cols).max(1.0);
+    let col = ((lx - OVF_PAD) / slot).floor().clamp(0.0, (g.cols - 1) as f32) as usize;
+    let row = ((ly - OVF_PAD) / OVF_CELL).floor().clamp(0.0, (g.rows - 1) as f32) as usize;
+    let in_col = (lx - OVF_PAD) - col as f32 * slot;
+    let after = usize::from(in_col > slot * 0.5);
+    (row * g.cols + col + after).min(g.shown)
 }
 
 #[cfg(test)]
@@ -981,13 +1021,13 @@ mod tests {
         assert!(!l.chevron);
         assert_eq!(l.block_width(), 12.0 * CELL);
         assert_eq!(l.extra_width(), 12.0 * CELL + 2.0 * SEP_GAP + SEP_W);
-        // a hidden icon is still in the panel, and the chevron comes back for it
+        // a hidden or never placed icon also stands in the strip while the switch is on
         let mut hidden = vec![false; 12];
         hidden[3] = true;
         let l = layout(&ids(12), &hidden, UNCAPPED);
-        assert_eq!(l.visible, (0..12).filter(|&i| i != 3).collect::<Vec<_>>());
-        assert_eq!(l.overflow, vec![3]);
-        assert!(l.chevron);
+        assert_eq!(l.visible, ids(12));
+        assert!(l.overflow.is_empty());
+        assert!(!l.chevron);
         // an empty strip is still nothing
         assert_eq!(layout(&[], &[], UNCAPPED), Layout::default());
     }
@@ -1099,6 +1139,33 @@ mod tests {
         assert_eq!(drop_move(&[], 4, true, DropTarget::Island, 6), Some((Dest::Strip, 0)));
         assert_eq!(drop_move(&[1, 2, 3], 4, true, DropTarget::Island, 3), Some((Dest::Strip, 2)));
         assert_eq!(drop_move(&[5, 7, 9], 7, false, DropTarget::Island, 9), None);
+    }
+
+    #[test]
+    fn overflow_icons_can_be_reordered_and_strip_icons_insert_at_the_chosen_gap() {
+        let vis = [0, 1];
+        let ovf = [2, 3, 4, 5];
+        // icon 2 (slot 0) dropped before slot 3 -> lands at index 2 without itself
+        assert_eq!(drop_move_in(&vis, &ovf, 2, DropTarget::OverflowAt(3), 9), Some((Dest::Hidden, 2)));
+        // icon 5 (slot 3) dropped at the front -> lands at index 0
+        assert_eq!(drop_move_in(&vis, &ovf, 5, DropTarget::OverflowAt(0), 9), Some((Dest::Hidden, 0)));
+        // dropped at its own left or right edge -> no move
+        assert_eq!(drop_move_in(&vis, &ovf, 3, DropTarget::OverflowAt(1), 9), None);
+        assert_eq!(drop_move_in(&vis, &ovf, 3, DropTarget::OverflowAt(2), 9), None);
+        // icon from the strip dropped before slot 1 -> hidden at index 1
+        assert_eq!(drop_move_in(&vis, &ovf, 0, DropTarget::OverflowAt(1), 9), Some((Dest::Hidden, 1)));
+
+        // gap hit-testing on a 2x4 grid (8 icons, 4 cols x 2 rows) at 1x scale
+        let limits = OvfLimits::UNBOUNDED;
+        let (w, h) = ovf_size_in(8, limits);
+        let rect = Rect::new(100, 200, 100 + w as i32, 200 + h as i32);
+        // left half of cell 0 -> gap 0; right half of cell 0 -> gap 1
+        assert_eq!(ovf_drop_slot(rect, 1.0, 8, limits, (100 + 10, 200 + 16)), 0);
+        assert_eq!(ovf_drop_slot(rect, 1.0, 8, limits, (100 + 30, 200 + 16)), 1);
+        // second row, right half of last cell (cell 7) -> gap 8
+        assert_eq!(ovf_drop_slot(rect, 1.0, 8, limits, (100 + w as i32 - 10, 200 + h as i32 - 12)), 8);
+        // empty panel -> gap 0
+        assert_eq!(ovf_drop_slot(rect, 1.0, 0, limits, (120, 220)), 0);
     }
 
     #[test]

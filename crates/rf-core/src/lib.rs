@@ -11,6 +11,7 @@ pub mod hotkey;
 pub mod media_duration;
 pub mod tr;
 pub mod namefilter;
+pub mod emoji;
 pub mod navtree;
 pub mod openrules;
 pub mod organize;
@@ -19,11 +20,14 @@ pub mod treecompare;
 pub mod previewpane;
 pub mod freedesktop_trash;
 pub mod recycle_bin;
+pub mod hyperdrive;
+pub mod launchguard;
 pub mod propcols;
 pub mod rename;
 pub mod shelf;
 pub mod sort;
 pub mod sortkeys;
+pub mod syncstate;
 pub mod dcjpeg;
 pub mod thumbcache;
 pub mod tags;
@@ -94,4 +98,7 @@ pub fn percent_decode(s: &str, plus_as_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 pub mod textload;
+pub mod legacynames;
 pub mod wintags;
+#[cfg(kani)]
+mod proofs;

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::panel as geo;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

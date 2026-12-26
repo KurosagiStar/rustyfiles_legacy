@@ -23,20 +23,26 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::clock::{self, ClockLines};
 use rf_win::dock::monitors::Content;
 use rf_win::dock::panel as geo;
 use rf_win::dock::status_order::{self, Status};
 use rf_win::dock::tray_strip::{self as ts, PointerButton, Press, Step};
+use rf_win::sysstatus::netspeed;
+use rf_win::sysstatus::network::NetworkSnapshot;
 
 use super::backdrop::IslandGlass;
 use super::host::{Kind, MonId};
 use super::look::Palette;
+use super::net_speed;
 use super::plan;
+
+/// How long files are held over the "Show desktop" strip before the desktop is shown: as over an app's icon before its window comes
+/// forward (`middle.rs`, `drag_over_icon`). Shorter, and a file carried across the corner would hide every window.
+const DESKTOP_HOLD: Duration = Duration::from_millis(700);
 
 pub struct RightIsland {
     glass: Rc<RefCell<IslandGlass>>,
@@ -65,10 +71,18 @@ pub struct RightIsland {
     lang: rf_win::inputlang::Current,
     /// The own control the pointer rests on, for its tooltip (`own_hover`).
     tip_on: Option<OwnTip>,
+    /// Files are held over the "Show desktop" strip: the task that shows the desktop after a moment. It stays until they leave the
+    /// strip, so one visit shows it once (`drag_over_strip`).
+    desktop_hold: Option<Task<()>>,
     /// The icons of the IMEs the button has shown, by text service (`rf_win::inputlang::ImeTool::clsid`): read once each, on a worker.
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
+    /// The network's speed as last read (`dock_network_speed`): `None` with the setting off, before the second reading and while no
+    /// network card is up.
+    speed: Option<net_speed::Texts>,
+    /// The task that reads it, while the setting is on.
+    speed_task: Option<Task<()>>,
 }
 
 /// A button held on one of the island's own buttons, from the press to the release.
@@ -111,6 +125,9 @@ const LANG_EVERY: Duration = Duration::from_millis(350);
 const LANG_IDLE: Duration = Duration::from_secs(5);
 /// The longest the worker looks without telling the island anything (the island may be gone: then the looking ends).
 const LANG_ROUND: Duration = Duration::from_secs(10);
+
+/// How often the network's speed is read while it is shown (off the UI thread).
+const SPEED_EVERY: Duration = Duration::from_secs(1);
 
 impl RightIsland {
     pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, lines: ClockLines, content: Content, cx: &mut Context<Self>) -> Self {
@@ -160,9 +177,10 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
+        island.network_speed_changed(cx);
         island
     }
 
@@ -190,6 +208,65 @@ impl RightIsland {
         }
         // (the lines are read again either way: the date's switch needs no new timer, and lines that did not change draw nothing)
         self.refresh_clock(cx);
+    }
+
+    /// The settings were read again: the speed beside the network symbol may have been switched on or off.
+    pub fn network_speed_changed(&mut self, cx: &mut Context<Self>) {
+        let on = self.mon.is_home() && net_speed::on(cx);
+        if on == self.speed_task.is_some() {
+            return;
+        }
+        self.speed_task = on.then(|| Self::follow_speed(cx));
+        if !on {
+            self.set_speed(None, cx);
+        }
+    }
+
+    /// Reads the network's speed every second for as long as the task is kept. Nothing is read while the dock is away or the user hid
+    /// the network button, and the first reading after that only starts the count: the time away is not averaged in.
+    fn follow_speed(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut last = None;
+            loop {
+                let seen = this.update(cx, |me, cx| {
+                    let hidden = cx.try_global::<crate::settings::Settings>().is_some_and(|s| status_order::is_hidden(&s.dock_status_hidden, Status::Network));
+                    !hidden && !super::host::dock_away_on(me.mon, cx)
+                });
+                let Ok(seen) = seen else { break };
+                let now = if seen { cx.background_executor().spawn(async { netspeed::read() }).await } else { None };
+                let rate = last.as_ref().zip(now.as_ref()).and_then(|(a, b)| netspeed::rate(a, b));
+                // (the last speed stays until the second reading after the dock came back, so the island does not change its width twice)
+                if (rate.is_some() || (seen && now.is_none())) && this.update(cx, |me, cx| me.set_speed(rate, cx)).is_err() {
+                    break;
+                }
+                last = now;
+                cx.background_executor().timer(SPEED_EVERY).await;
+            }
+        })
+    }
+
+    /// The speed was read: the button and an open tip follow it. The same text draws nothing.
+    fn set_speed(&mut self, rate: Option<netspeed::Rate>, cx: &mut Context<Self>) {
+        let speed = rate.map(net_speed::Texts::of);
+        if speed != self.speed {
+            self.speed = speed;
+            // (the button is wider with a speed in it: the island's width follows, as with the drives)
+            self.drives_changed(cx);
+            self.refresh_tip(Status::Network, cx);
+        }
+    }
+
+    /// The tip over one of the island's own buttons says what is new at once, while the pointer rests on it. Only the text of a tip
+    /// already shown, and only with the pointer on the button: the island is not always told the pointer left (`tip_on` may be stale),
+    /// and a tip opened from here then stood where the pointer was not. After this update, not inside it (issue 193: showing the tip
+    /// reads this island).
+    fn refresh_tip(&self, which: Status, cx: &mut Context<Self>) {
+        if self.tip_on == Some(OwnTip::Status(which))
+            && let Some(anchor) = self.own_anchor(OwnTip::Status(which), cx)
+            && geo::cursor().is_some_and(|(x, y)| anchor.rect.contains(x, y))
+        {
+            cx.defer(move |cx| super::tray_tip::update(Some(anchor), cx));
+        }
     }
 
     /// The input language was read: the button follows it. A reading without a window in front keeps the name that was shown.
@@ -243,16 +320,8 @@ impl RightIsland {
             // (the button comes and goes with the second layout: the island's width follows, as with the drives)
             self.drives_changed(cx);
             // The tip over the IME's mode says the new mode at once, as the volume's says its new level: the mode also changes while
-            // the pointer rests on it (the IME's key, or the desktop clicked), and the tip kept the old name. Only the text of a tip
-            // already shown, and only with the pointer on the button: the island is not always told the pointer left (`tip_on` may
-            // be stale), and a tip opened from here then stood where the pointer was not. After this update, not inside it (issue
-            // 193: showing the tip reads this island).
-            if self.tip_on == Some(OwnTip::Status(Status::ImeMode))
-                && let Some(anchor) = self.own_anchor(OwnTip::Status(Status::ImeMode), cx)
-                && geo::cursor().is_some_and(|(x, y)| anchor.rect.contains(x, y))
-            {
-                cx.defer(move |cx| super::tray_tip::update(Some(anchor), cx));
-            }
+            // the pointer rests on it (the IME's key, or the desktop clicked), and the tip kept the old name.
+            self.refresh_tip(Status::ImeMode, cx);
         }
         self.lang.clone()
     }
@@ -336,7 +405,9 @@ impl RightIsland {
         let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
         let (first, step, button, glass) = self.status_geo(cx)?;
         let near = cursor.1 >= glass.top - glass.height() && cursor.1 < glass.bottom + glass.height() && cursor.0 >= glass.left - step && cursor.0 < glass.right + step;
-        near.then(|| status_order::drop_index(self.status_buttons(cx).len(), first, step, button, cursor.0))
+        let unit = super::host::side_unit_on(self.mon, cx)?;
+        let widths: Vec<i32> = self.status_widths(cx).iter().map(|w| rf_win::dock::layout::px(*w, unit)).collect();
+        near.then(|| status_order::drop_index(first, step - button, &widths, cursor.0))
     }
 
     /// Whether the pointer at `cursor` is on this button.
@@ -344,7 +415,28 @@ impl RightIsland {
         let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
         let Some((first, step, button, glass)) = self.status_geo(cx) else { return false };
         let Some(i) = self.status_buttons(cx).iter().position(|s| *s == which) else { return false };
-        rf_win::dock::layout::Rect::from_xywh(first + i as i32 * step, glass.top + (glass.height() - button) / 2, button, button).contains(cursor.0, cursor.1)
+        // (a wider button moves the buttons after it and is wider itself: `status_widths`)
+        let Some(unit) = super::host::side_unit_on(self.mon, cx) else { return false };
+        let widths = self.status_widths(cx);
+        let extra = |w: f32| rf_win::dock::layout::px(w - plan::BUTTON, unit);
+        let left = first + i as i32 * step + widths[..i].iter().map(|w| extra(*w)).sum::<i32>();
+        rf_win::dock::layout::Rect::from_xywh(left, glass.top + (glass.height() - button) / 2, button + extra(widths[i]), button).contains(cursor.0, cursor.1)
+    }
+
+    /// The widths of the island's own buttons, in their order (dock units): `plan::BUTTON`, and on a horizontal dock the wider ones
+    /// of the battery block (`plan::BATTERY_BLOCK_BUTTON`, `dock_battery_block`) and of the network's speed (`net_speed::button_width`,
+    /// `dock_network_speed`). Along a side edge the column keeps its width, and both buttons stay square.
+    fn status_widths(&self, cx: &App) -> Vec<f32> {
+        let block = battery_block_wide(cx);
+        let speed = self.speed.is_some() && !super::host::vertical(cx);
+        self.status_buttons(cx)
+            .iter()
+            .map(|s| match s {
+                Status::Battery if block => plan::BATTERY_BLOCK_BUTTON,
+                Status::Network if speed => net_speed::button_width(),
+                _ => plan::BUTTON,
+            })
+            .collect()
     }
 
     /// The left button went down on one of the island's own buttons: the pointer is looked at until it is up again.
@@ -433,7 +525,7 @@ impl RightIsland {
             return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         if self.mon.is_home() {
-            plan::right_width_for(&self.lines, self.status_buttons(cx).len()) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::right_width_with(&self.lines, &self.status_widths(cx)) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
@@ -482,14 +574,14 @@ impl RightIsland {
 
     /// A right click at `at` (the window's logical px): the island's menu for what is there (`island_menu`): the empty glass (or
     /// anywhere on the island with Shift held, or a plain right click on the overflow chevron), one of the island's own symbols, the
-    /// clock or the bell. Without Shift, a tray icon's right click is its program's, and the volume symbol's is the list of output
-    /// devices: nothing here.
+    /// clock or the bell. Without Shift, a tray icon's right click is its program's: nothing here. The volume symbol's right click
+    /// is its menu (sound settings, volume mixer) only with its switch on; off, it is the output devices (`open_output_devices`).
     fn right_click(&mut self, at: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
         let spot = if shift {
             super::island_menu::Spot::Glass
         } else {
             let Some(spot) = self.spot_at(at, true, cx) else { return };
-            if spot == super::island_menu::Spot::Status(Status::Volume) {
+            if spot == super::island_menu::Spot::Status(Status::Volume) && !volume_right_click_opens_menu(cx) {
                 return;
             }
             spot
@@ -600,7 +692,7 @@ impl RightIsland {
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls(clock_width, super::tray_strip::shape(cx), self.tray_extra, self.status_buttons(cx).len());
+            let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
             // the "Show desktop" strip after the bell (the last box), the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
@@ -611,6 +703,28 @@ impl RightIsland {
         } else {
             super::empty::right_controls_secondary(clock_width, self.content.bell)
         }
+    }
+
+    /// Files are held over the "Show desktop" strip (`over`) or have left it. After [`DESKTOP_HOLD`] there the desktop is shown and the
+    /// files can be let go on it, as over the end of Windows' taskbar (issue 5493: the strip took no notice of them). It is what a
+    /// click there does.
+    fn drag_over_strip(&mut self, over: bool, cx: &mut Context<Self>) {
+        if !over {
+            self.desktop_hold = None;
+            return;
+        }
+        if self.desktop_hold.is_some() {
+            return;
+        }
+        self.desktop_hold = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DESKTOP_HOLD).await;
+            let _ = this.update(cx, |_, cx| {
+                // (the files are still in the hand; leaving the strip has ended this task)
+                if cx.has_active_drag() {
+                    crate::shell::keylayer::toggle_show_desktop();
+                }
+            });
+        }));
     }
 
     /// The pointer rests on (`on`) or left one of the island's own controls: the tray's tooltip window shows its name above it, as
@@ -642,7 +756,7 @@ impl RightIsland {
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls(clock_w, shape, self.tray_extra, self.status_buttons(cx).len()), cells)
+            (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
         } else {
             (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
         };
@@ -654,6 +768,8 @@ impl RightIsland {
                 // (the battery says its level and what it is doing, as Windows' own does)
                 match s {
                     Status::Battery => super::sysstate::battery_tip(cx),
+                    // (the network says what the PC is connected through, as Windows' own does, and the speed while it is read)
+                    Status::Network => network_tip(super::sysstate::network(cx), self.speed.as_ref()),
                     // (the volume says its level, as Windows' own symbol does: issue 147, "the Volume % when changing the volume")
                     Status::Volume => volume_tip(rf_win::sysstatus::audio::snapshot().filter(|a| a.available).map(|a| (a.volume, a.muted))),
                     // (the IME's mode by its name, as Windows' own symbol says it; the symbol itself for an IME whose modes have no
@@ -730,18 +846,19 @@ fn icon_button(id: &'static str, icon: L, pal: Palette, k: f32) -> impl IntoElem
         .child(Icon::new(icon).size(px(STATUS_GLYPH * k)).text_color(pal.text().hsla()))
 }
 
-/// The network button. A Wi-Fi signal of fewer than full bars is drawn over the whole symbol in a faint tone, as Windows' taskbar
-/// does: the symbols of fewer bars have no top arcs, so alone they sat low in the button beside the others, and read as a weak
-/// signal even at two bars of three (#2376).
-fn network_button(icon: L, pal: Palette, k: f32) -> gpui::AnyElement {
-    if !matches!(icon, L::WifiZero | L::WifiLow | L::WifiHigh) {
-        return icon_button("dock-network", icon, pal, k).into_any_element();
-    }
+/// The network button, with the speed beside its symbol when there is one to show (`dock_network_speed`). A Wi-Fi signal of fewer than
+/// full bars is drawn over the whole symbol in a faint tone, as Windows' taskbar does: the symbols of fewer bars have no top arcs, so
+/// alone they sat low in the button beside the others, and read as a weak signal even at two bars of three (#2376).
+fn network_button(icon: L, speed: Option<&net_speed::Texts>, pal: Palette, k: f32) -> gpui::AnyElement {
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
     let glyph = px(STATUS_GLYPH * k);
+    let weak = matches!(icon, L::WifiZero | L::WifiLow | L::WifiHigh);
     div()
         .id("dock-network")
-        .size(px(plan::BUTTON * k))
+        .w(px(speed.map_or(plan::BUTTON, |_| net_speed::button_width()) * k))
+        .h(px(plan::BUTTON * k))
+        .px(px((plan::BUTTON - STATUS_GLYPH) / 2.0 * k))
+        .gap(px(plan::SPEED_GAP * k))
         .flex()
         .items_center()
         .justify_center()
@@ -752,19 +869,40 @@ fn network_button(icon: L, pal: Palette, k: f32) -> gpui::AnyElement {
         .child(
             div()
                 .relative()
+                .flex_shrink_0()
                 .size(glyph)
-                .child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.3)))
+                .when(weak, |d| d.child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.3))))
                 .child(div().absolute().top_0().left_0().child(Icon::new(icon).size(glyph).text_color(pal.text().hsla()))),
         )
+        .children(speed.map(|s| net_speed::lines(s, pal, k)))
         .into_any_element()
 }
 
 /// The battery button: its symbol alone, or (`dock_battery_level`) a smaller symbol over the percentage, both coloured when the
-/// battery charges or runs low (see `cc_model::battery_tone`). The same 32 px square either way, so the island keeps its width.
+/// battery charges or runs low (see `cc_model::battery_tone`), or (`dock_battery_block`) a filled block (`battery_level_block`), which on a
+/// horizontal dock has a wider button (`battery_block_wide`).
 fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
     let icon = super::sysstate::battery_icon(cx);
     let level = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_level);
     let snap = cx.try_global::<super::sysstate::SysState>().map(|s| s.battery);
+    let block = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_block);
+    if let Some(snap) = snap.filter(|_| block) {
+        let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+        let width = if battery_block_wide(cx) { plan::BATTERY_BLOCK_BUTTON } else { plan::BUTTON };
+        return div()
+            .id("dock-battery")
+            .w(px(width * k))
+            .h(px(plan::BUTTON * k))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8. * k))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(battery_level_block(&super::cc_model::battery_block(&snap), pal, k))
+            .into_any_element();
+    }
     let Some(snap) = snap.filter(|_| level) else { return icon_button("dock-battery", icon, pal, k).into_any_element() };
     let color: gpui::Hsla = match super::cc_model::battery_tone(&snap) {
         super::cc_model::BatteryTone::Plain => pal.text().hsla(),
@@ -791,6 +929,125 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         );
     }
     b.into_any_element()
+}
+
+/// Whether the battery button is the battery block's wider one (`dock_battery_block`, a horizontal dock, a battery to show).
+fn battery_block_wide(cx: &App) -> bool {
+    !super::host::vertical(cx)
+        && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_block)
+        && cx.try_global::<super::sysstate::SysState>().is_some_and(|s| s.battery.present)
+}
+
+/// `dock_battery_block`: the level as Samsung's One UI 7 shows it, a rounded block, its track the text's colour faint, filled from
+/// the left (`cc_model::battery_block`'s tone) as far as the level, and in it the state's small picture and the number in the
+/// island's own dark (on the dark glass) or light (on the light glass), so they read on the fill and on the track alike. The whole
+/// width of the button's square: smaller, the picture before the number could not be made out.
+fn battery_level_block(b: &super::cc_model::BatteryBlock, pal: Palette, k: f32) -> gpui::AnyElement {
+    use super::cc_model::BatteryTone;
+    const W: f32 = 32.;
+    // (19 high it stood out above the other symbols; 16 is about Windows' own battery's height)
+    const H: f32 = 16.;
+    const R: f32 = 5.;
+    let fill: Hsla = match b.tone {
+        BatteryTone::Plain => pal.text().hsla(),
+        BatteryTone::Charging => gpui::rgb(0x3fb950).into(),
+        BatteryTone::Low => gpui::rgb(0xf0a030).into(),
+        BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
+    };
+    // (the colours at full strength jumped out of the island; half their saturation reads as the state without shouting)
+    let mut fill = fill;
+    fill.s *= 0.55;
+    let mut track = pal.text().hsla();
+    track.a *= 0.4;
+    // (dark on the dark glass's white fill, white on the light glass's dark one; the palette turns between the two)
+    let ink = super::look::Tint::mix(super::look::Tint::new(0x101010, 1.0), super::look::Tint::new(0xffffff, 1.0), pal.mix).hsla();
+    // (painted as the block's own shape cut off at the level, not as a bar rounded on its left: at a few percent such a bar is
+    // narrower than the corner, and its square ends stuck out over the block's rounded edge)
+    let level = b.fill;
+    let bar = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let outline = super::cc_model::battery_fill_outline(w, h, R * k, w * level);
+            if outline.len() < 3 {
+                return;
+            }
+            let pts: Vec<Point<Pixels>> = outline.iter().map(|&(a, b)| point(px(x + a), px(y + b))).collect();
+            let mut path = PathBuilder::fill();
+            path.add_polygon(&pts, true);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, fill);
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .size_full();
+    let glyph = b.glyph.map(|g| match g {
+        L::Zap => filled_bolt(ink, 11. * k),
+        L::TriangleAlert => bold_exclamation(ink, 11. * k),
+        _ => Icon::new(g).size(px(11. * k)).text_color(ink).into_any_element(),
+    });
+    let content = h_flex()
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(px(1. * k))
+        .children(glyph)
+        .child(div().text_size(px(11. * k)).line_height(px(H * k)).font_weight(gpui::FontWeight::BOLD).text_color(ink).child(SharedString::from(b.number.clone())));
+    div().relative().w(px(W * k)).h(px(H * k)).rounded(px(R * k)).bg(track).child(bar).child(content).into_any_element()
+}
+
+/// A bare, bold "!" for the battery block when the battery is all but empty (Lucide's own sit in a circle or a triangle, which at a
+/// dozen pixels in a 16 px block read as a blot). As narrow as the mark itself, so it sits close to the number.
+fn bold_exclamation(color: Hsla, size: f32) -> gpui::AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // on a 10 by 24 grid: a stroke narrowing downwards, and a dot under it
+            const STROKE: [(f32, f32); 4] = [(2.5, 2.), (7.5, 2.), (6.5, 15.5), (3.5, 15.5)];
+            const DOT: [(f32, f32); 4] = [(2.75, 18.), (7.25, 18.), (7.25, 22.), (2.75, 22.)];
+            let s = f32::from(bounds.size.height) / 24.;
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            for part in [&STROKE, &DOT] {
+                let pts: Vec<Point<Pixels>> = part.iter().map(|&(a, b)| point(px(x + a * s), px(y + b * s))).collect();
+                let mut b = PathBuilder::fill();
+                b.add_polygon(&pts, true);
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .w(px(size * 10. / 24.))
+    .h(px(size))
+    .into_any_element()
+}
+
+/// Lucide's bolt filled (its own is an outline, which at a dozen pixels reads as a scribble).
+fn filled_bolt(color: Hsla, size: f32) -> gpui::AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // Lucide's bolt on its 24 grid, as a polygon
+            const BOLT: [(f32, f32); 6] = [(4., 14.), (14., 2.), (12., 10.), (20., 10.), (10., 22.), (12., 14.)];
+            let s = f32::from(bounds.size.width) / 24.;
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let pts: Vec<Point<Pixels>> = BOLT.iter().map(|&(a, b)| point(px(x + a * s), px(y + b * s))).collect();
+            let mut b = PathBuilder::fill();
+            b.add_polygon(&pts, true);
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+    .into_any_element()
 }
 
 /// The input language as the island reads it. `RUSTYFILES_DOCK_LANG=ENG` stands in for a second keyboard layout on a PC that has one,
@@ -844,7 +1101,7 @@ fn ime_button(icon: Option<std::sync::Arc<RenderImage>>, pal: Palette, k: f32) -
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(gpui_kit::img(icon).size(px(20. * k)))
+        .child(gpui::img(icon).size(px(20. * k)))
         .into_any_element()
 }
 
@@ -899,22 +1156,26 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
 }
 
 /// The setting "Masaüstünü göster şeridi" (issue 127).
-fn show_desktop_on(cx: &App) -> bool {
+pub(super) fn show_desktop_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
 /// and shows the desktop, the next one brings them back (Win+D's own toggle, `shell::keylayer`).
-fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> impl IntoElement {
+fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
     div()
         .id("dock-show-desktop")
         .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mr(px(-plan::SIDE_PAD * k)).h(px(plan::BUTTON * k)))
         .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).h(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mb(px(-plan::SIDE_PAD * k)).w(px(plan::BUTTON * k)))
         .flex_shrink_0()
         .rounded(px(3. * k))
-        .border_l_1()
+        // the hairline stands between the strip and the clock: on its left on a horizontal dock, on its top on a vertical one (a
+        // Discord report, 2026-12-19: on a right-side Dock the line ran down the strip's side)
+        .when(!vertical, |d| d.border_l_1())
+        .when(vertical, |d| d.border_t_1())
         .border_color(pal.separator().hsla())
         .hover(move |s| s.bg(pal.hover_fill().hsla()))
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(pal.hover_fill().hsla()))
         .on_click(|_, _, _| crate::shell::keylayer::toggle_show_desktop())
 }
 
@@ -1002,7 +1263,7 @@ impl RightIsland {
         if notches == 0 {
             return;
         }
-        let Some((after, muted)) = turn_system_volume(notches) else { return };
+        let Some((after, muted)) = turn_system_volume(notches, wheel_step(cx.try_global::<crate::settings::Settings>(), true)) else { return };
         cx.stop_propagation();
         // the tip above the symbol says the new level at once (the snapshot may not have it yet)
         if self.tip_on == Some(OwnTip::Status(Status::Volume))
@@ -1019,13 +1280,13 @@ impl RightIsland {
     }
 }
 
-/// Turns the system's volume by `notches` of the wheel: 2 % a notch from the level Windows reports, and an upward turn lifts the mute
+/// Turns the system's volume by `notches` of the wheel: `step` % a notch (2 unless the user picked another) from the level Windows reports, and an upward turn lifts the mute
 /// so the level can grow (issue 3420). The new level and whether it is muted come back for the tip or the icon to show at once (the
 /// snapshot may not have it yet); `None` when there is no sound device to turn. The volume symbol of the right island and, with
 /// `dock_scroll_volume_overall`, the wheel over a dock icon both turn the system by this one rule (issue 3604).
-pub(super) fn turn_system_volume(notches: i32) -> Option<(f32, bool)> {
+pub(super) fn turn_system_volume(notches: i32, step: u8) -> Option<(f32, bool)> {
     let now = rf_win::sysstatus::audio::snapshot().filter(|s| s.available)?;
-    let after = volume_after_notches(now.volume, notches);
+    let after = volume_after_notches(now.volume, notches, step);
     let unmute = wheel_unmutes(now.muted, notches, after);
     // (the user's own change: HyperIsland shows it, as it does for the volume keys)
     super::hyperisland::sources::note_user_change();
@@ -1046,14 +1307,43 @@ fn volume_tip(level: Option<(f32, bool)>) -> String {
     }
 }
 
+/// The network symbol's tip: the connection and its state ("Ethernet: Bağlı"), and the speed under it with `dock_network_speed`. Only
+/// the symbol's name before the first reading, and when Windows does not tell.
+fn network_tip(network: Option<NetworkSnapshot>, speed: Option<&net_speed::Texts>) -> String {
+    let connection = match network.filter(|n| n.available) {
+        Some(n) => {
+            let text = super::cc_model::network_text(&n, super::cc_model::Words::current());
+            format!("{}: {}", text.title, text.subtitle)
+        }
+        None => super::status_card::name(Status::Network).to_string(),
+    };
+    match speed {
+        Some(s) => format!("{connection}\n{}", s.tip()),
+        None => connection,
+    }
+}
+
 /// Whether a wheel turn over the volume symbol lifts the mute: only upward to a level above nothing (issue 3420).
 fn wheel_unmutes(muted: bool, notches: i32, after: f32) -> bool {
     muted && notches > 0 && after > 0.0
 }
 
-/// The volume after `notches` wheel notches from `volume` (0.0 to 1.0): 2 % a notch, as Windows' own symbol does.
-fn volume_after_notches(volume: f32, notches: i32) -> f32 {
-    ((volume * 50.0).round() + notches as f32).clamp(0.0, 50.0) / 50.0
+/// What a notch of the wheel turns a volume on the dock by, in hundredths: `dock_scroll_volume_step`, or while that is 0 (the
+/// default) each volume's own step: 2 for the system's, as over Windows' own symbol, and [`rf_win::appvolume::STEP`] for an app's.
+pub(super) fn wheel_step(settings: Option<&crate::settings::Settings>, system: bool) -> u8 {
+    match settings.map_or(0, |s| s.dock_scroll_volume_step) {
+        0 if system => 2,
+        0 => rf_win::appvolume::STEP as u8,
+        step => step.min(100),
+    }
+}
+
+/// The volume after `notches` wheel notches from `volume` (0.0 to 1.0): `step` % a notch (2 by default, as Windows' own symbol does).
+fn volume_after_notches(volume: f32, notches: i32, step: u8) -> f32 {
+    // shortcut: a step that doesn't divide 100 (only written by hand) leaves an uneven last step at the top; fine while the
+    // dropdown offers divisors of 100 only
+    let steps = 100.0 / f32::from(step.max(1));
+    ((volume * steps).round() + notches as f32).clamp(0.0, steps) / steps
 }
 
 /// What a click on the network or the volume symbol does (the symbols are the primary monitor's).
@@ -1082,8 +1372,19 @@ fn open_volume(cx: &mut App) {
     }
 }
 
-/// A right click on the volume symbol: the output devices, to choose the one Windows plays to (issue 22). Our control centre opens
-/// with its list of them open; with Windows' own quick settings in use, it is Windows' sound page.
+/// Whether a right click on the volume symbol opens its menu: only with the switch "Ses simgesine sağ tık menüyü açsın" on
+/// (off by default, so the released right click, the output devices at once, stays).
+fn volume_right_click_opens_menu(cx: &App) -> bool {
+    volume_right_click_menu(cx.try_global::<crate::settings::Settings>().map(|s| s.dock_volume_right_click_menu))
+}
+
+/// The decision itself, apart from where the setting is read: no setting read yet is off, as the default is.
+fn volume_right_click_menu(setting: Option<bool>) -> bool {
+    setting.unwrap_or(false)
+}
+
+/// A right click on the volume symbol with the menu switch off: the output devices, to choose the one Windows plays to (issue 22).
+/// Our control centre opens with its list of them open; with Windows' own quick settings in use, it is Windows' sound page.
 fn open_output_devices(cx: &mut App) {
     if own_control_centre(cx) {
         super::panel::show_output_devices_on(MonId::HOME, cx);
@@ -1094,11 +1395,20 @@ fn open_output_devices(cx: &mut App) {
 
 impl Render for RightIsland {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // (an island places its clicks, its magnification and its region from its left edge: it is not mirrored for a right-to-left
+        // language, as a dock reads the same both ways; `i18n::set`)
+        window.keep_left_to_right(true);
+        // (a file drag that ended or left the island's window tells the strip nothing)
+        if self.desktop_hold.is_some() && !cx.has_active_drag() {
+            self.desktop_hold = None;
+        }
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
         // While a panel's glass has grown out of this island (grow_host.rs) the island's own glass is put away and the whole row stays on
         // the panel's glass: the island paints no fill of its own over it (nothing of the row fades, so no frames are asked for).
         let grown = super::grow_host::island_fade(self.mon, Kind::Right, cx);
         let fallback = fallback && grown.is_none();
+        // (the row stands on the panel's glass then, and takes the panel's tone; issue 4160)
+        let pal = if grown.is_some() { super::panel::palette(cx) } else { pal };
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
         // every length below is a dock unit (the default size's logical px) times the side islands' size factor
         let k = super::host::side_size_on(self.mon, cx);
@@ -1185,7 +1495,7 @@ impl Render for RightIsland {
                     // (nothing to type in: a cross drawn as the other symbols are, as Windows' taskbar draws its own, not the letter)
                     Status::ImeMode if self.ime_off() => icon_button("dock-ime-mode", L::X, pal, k).into_any_element(),
                     Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
-                    Status::Network => network_button(network_icon, pal, k),
+                    Status::Network => network_button(network_icon, self.speed.as_ref().filter(|_| !vertical), pal, k),
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
                     Status::Battery => battery_button(cx, pal, k),
                 };
@@ -1199,10 +1509,11 @@ impl Render for RightIsland {
                             super::tray_tip::press(cx);
                             me.status_down(which, e.click_count, cx)
                         }))
-                        // a right click on the volume symbol: the output devices, to choose from (Shift+Right-click opens the dock menu instead)
+                        // a right click on the volume symbol with its menu switch off: the output devices, to choose from
+                        // (Shift+Right-click opens the dock menu instead; switch on, the island menu handles it)
                         .when(which == Status::Volume, |d| {
                             d.on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
-                                if !ev.modifiers.shift {
+                                if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
                                     open_output_devices(cx);
                                 }
                             })
@@ -1216,8 +1527,8 @@ impl Render for RightIsland {
                 && let Some(at) = buttons.iter().position(|b| *b == which)
                 && status_order::drop_moves(at, insert)
             {
-                let x = insert as f32 * (plan::BUTTON + plan::RIGHT_GAP) - plan::RIGHT_GAP / 2.0;
-                let accent: Hsla = gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+                let x = self.status_widths(cx).iter().take(insert).map(|w| w + plan::RIGHT_GAP).sum::<f32>() - plan::RIGHT_GAP / 2.0;
+                let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
                 row = row.child(div().absolute().when(!vertical, |d| d.left(px(x * k - 1.0)).top(px(4. * k)).w(px(2.)).h(px((plan::BUTTON - 8.) * k))).when(vertical, |d| d.top(px(x * k - 1.0)).left(px(4. * k)).h(px(2.)).w(px((plan::BUTTON - 8.) * k))).rounded_full().bg(accent));
             }
             row
@@ -1277,7 +1588,10 @@ impl Render for RightIsland {
                                 super::tray_tip::press(cx);
                                 cx.stop_propagation();
                             })
-                            .child(show_desktop_strip(pal, k, vertical)),
+                            // (on the strip, not on this box: the strip reaches past it to the island's end, where the pointer goes)
+                            .child(show_desktop_strip(pal, k, vertical).on_drag_move::<ExternalPaths>(cx.listener(|me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                                me.drag_over_strip(ev.bounds.contains(&ev.event.position), cx)
+                            }))),
                     )
                 }),
         )
@@ -1304,12 +1618,53 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
 mod tests {
     #[test]
     fn a_wheel_notch_over_the_volume_symbol_is_two_percent() {
-        assert_eq!(super::volume_after_notches(0.40, 1), 0.42);
-        assert_eq!(super::volume_after_notches(0.40, -3), 0.34);
-        assert_eq!(super::volume_after_notches(0.99, 2), 1.0);
-        assert_eq!(super::volume_after_notches(0.01, -1), 0.0);
+        assert_eq!(super::volume_after_notches(0.40, 1, 2), 0.42);
+        assert_eq!(super::volume_after_notches(0.40, -3, 2), 0.34);
+        assert_eq!(super::volume_after_notches(0.99, 2, 2), 1.0);
+        assert_eq!(super::volume_after_notches(0.01, -1, 2), 0.0);
         // a level between steps comes to the nearest step first
-        assert_eq!(super::volume_after_notches(0.411, 1), 0.44, "0.411 is taken as the step 0.42, one notch up");
+        assert_eq!(super::volume_after_notches(0.411, 1, 2), 0.44, "0.411 is taken as the step 0.42, one notch up");
+        // a step the user picked (Settings > Dock)
+        assert_eq!(super::volume_after_notches(0.40, 1, 1), 0.41);
+        assert_eq!(super::volume_after_notches(0.40, -1, 5), 0.35);
+        assert_eq!(super::volume_after_notches(0.97, 1, 10), 1.0);
+    }
+
+    #[test]
+    fn the_wheel_step_is_each_volumes_own_unless_one_is_picked() {
+        use crate::settings::Settings;
+        let step = |v: u8| Settings { dock_scroll_volume_step: v, ..Default::default() };
+        assert_eq!(super::wheel_step(None, true), 2, "no setting read yet: the default");
+        assert_eq!(super::wheel_step(None, false), rf_win::appvolume::STEP as u8);
+        assert_eq!(super::wheel_step(Some(&step(0)), true), 2);
+        assert_eq!(super::wheel_step(Some(&step(0)), false), rf_win::appvolume::STEP as u8);
+        assert_eq!(super::wheel_step(Some(&step(1)), true), 1);
+        assert_eq!(super::wheel_step(Some(&step(1)), false), 1);
+        assert_eq!(super::wheel_step(Some(&step(250)), true), 100, "a number written by hand above the whole is the whole");
+    }
+
+    #[test]
+    fn the_network_tip_says_the_connection_and_the_speed_under_it() {
+        use super::net_speed::Texts;
+        use super::{NetworkSnapshot, network_tip};
+        use rf_win::sysstatus::network::{Link, Reach};
+        crate::dock_page::while_turkish(|| {
+            let cable = NetworkSnapshot { available: true, link: Link::Ethernet, reach: Reach::Internet, ..Default::default() };
+            let speed = Texts { down: "1,20 MB/sn".into(), up: "0 KB/sn".into() };
+            assert_eq!(network_tip(Some(cable.clone()), None), "Ethernet: Bağlı");
+            assert_eq!(network_tip(Some(cable), Some(&speed)), "Ethernet: Bağlı\nİndirme 1,20 MB/sn, yükleme 0 KB/sn");
+            assert_eq!(network_tip(Some(NetworkSnapshot { available: true, ..Default::default() }), None), "Ağ: Bağlı değil");
+            // not read yet, or Windows does not tell: the name alone, not "not connected"
+            assert_eq!(network_tip(None, None), "Ağ");
+            assert_eq!(network_tip(Some(NetworkSnapshot::default()), None), "Ağ");
+        });
+    }
+
+    #[test]
+    fn the_volume_right_click_is_the_output_devices_unless_the_menu_is_asked_for() {
+        assert!(!super::volume_right_click_menu(None), "no setting read yet: off, as the default is");
+        assert!(!super::volume_right_click_menu(Some(false)), "switch off: today's right click");
+        assert!(super::volume_right_click_menu(Some(true)), "switch on: the menu");
     }
 
     #[test]

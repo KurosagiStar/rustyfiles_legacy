@@ -27,6 +27,10 @@ pub struct TagStore {
     /// Key: lower-cased absolute path.
     pub items: BTreeMap<String, Tagged>,
     pub next_id: u32,
+    /// Set when `load` could not read an existing file (such as a lock or permission error)
+    /// so a later `save` does not overwrite the user's tags with an empty store.
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 impl Default for TagStore {
@@ -48,6 +52,7 @@ impl Default for TagStore {
                 .collect(),
             items: BTreeMap::new(),
             next_id: defaults.len() as u32 + 1,
+            unreadable: false,
         }
     }
 }
@@ -99,6 +104,18 @@ impl TagStore {
 
     pub fn has(&self, p: &Path, id: u32) -> bool {
         self.tags_of(p).contains(&id)
+    }
+
+    /// Whether at least one path in `paths` carries a tag.
+    pub fn any_tagged(&self, paths: &[PathBuf]) -> bool {
+        !self.items.is_empty() && paths.iter().any(|p| !self.tags_of(p).is_empty())
+    }
+
+    /// Removes every tag from each path in `paths`, leaving tagged items inside a folder untouched (issue 4904).
+    pub fn clear(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.items.remove(&key(p));
+        }
     }
 
     /// Color (`0xRRGGBB`) of the first defined tag assigned to `p`, if any.
@@ -194,11 +211,34 @@ impl TagStore {
         self.items.iter().filter(|(k, _)| roots.iter().any(|r| is_at_or_under(k, r))).map(|(_, v)| v.path.clone()).collect()
     }
 
-    /// Keep tags when a file is renamed/moved inside the app.
+    /// Keep tags when a file is renamed/moved inside the app. A folder takes what is tagged
+    /// inside it along: renaming the folder alone left those items under the old path, where
+    /// no lookup reached them and the gone-item prune later forgot them for good.
     pub fn moved(&mut self, from: &Path, to: &Path) {
-        if let Some(mut v) = self.items.remove(&key(from)) {
-            v.path = to.to_path_buf();
-            self.items.insert(key(to), v);
+        let from_key = key(from);
+        // (the place inside the folder is read off the spelling, segment by segment, so the
+        // item keeps its own letter case below the new name)
+        let depth = from_key.split('\\').filter(|c| !c.is_empty()).count();
+        let keys: Vec<String> = self.items.keys().filter(|k| is_at_or_under(k, &from_key)).cloned().collect();
+        for k in keys {
+            let Some(mut v) = self.items.remove(&k) else { continue };
+            let spelled = v.path.to_string_lossy();
+            // (a long path's verbatim prefix is not a segment, as `key` reads it)
+            let spelled = spelled.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&spelled).to_string();
+            let inside: Vec<&str> = spelled.split(['\\', '/']).filter(|c| !c.is_empty()).skip(depth).collect();
+            v.path = if inside.is_empty() {
+                to.to_path_buf()
+            } else {
+                PathBuf::from(format!("{}\\{}", to.to_string_lossy().trim_end_matches(['\\', '/']), inside.join("\\")))
+            };
+            // a stale item already at the new place keeps its tags too, as in `rekey`
+            let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged { path: v.path.clone(), tags: Vec::new() });
+            e.path = v.path;
+            for t in v.tags {
+                if !e.tags.contains(&t) {
+                    e.tags.push(t);
+                }
+            }
         }
     }
 
@@ -213,7 +253,10 @@ impl TagStore {
             }
             Err(e) => {
                 log::warn!("tags load {}: {e}", path.display());
-                return Self::default();
+                return Self {
+                    unreadable: true,
+                    ..Self::default()
+                };
             }
         };
         match serde_json::from_str::<TagStore>(text.trim_start_matches('\u{feff}')) {
@@ -231,6 +274,12 @@ impl TagStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.unreadable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "tags file could not be read; refusing to overwrite",
+            ));
+        }
         static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let mut n = LOCK.lock();
         *n += 1;
@@ -376,6 +425,18 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_folder_keeps_the_tags_of_what_is_inside_it() {
+        let p = |x: &str| PathBuf::from(x);
+        let mut s = TagStore::default();
+        s.toggle(&[p(r"C:\Work"), p(r"C:\Work\a.txt"), p(r"C:\Work\Sub\deep.txt"), p(r"\\?\C:\Work\long.txt"), p(r"C:\Workshop\b.txt")], 5);
+        s.moved(Path::new(r"c:\work"), Path::new(r"C:\Jobs"));
+        let mut now: Vec<String> = s.paths_with(5).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        now.sort();
+        assert_eq!(now, [r"C:\Jobs", r"C:\Jobs\Sub\deep.txt", r"C:\Jobs\a.txt", r"C:\Jobs\long.txt", r"C:\Workshop\b.txt"]);
+        assert!(s.has(Path::new(r"C:\Jobs\a.txt"), 5) && !s.has(Path::new(r"C:\Work\a.txt"), 5));
+    }
+
+    #[test]
     fn toggle_and_query() {
         let mut s = TagStore::default();
         let a = PathBuf::from(r"C:\A.txt");
@@ -460,5 +521,82 @@ mod tests {
         s.forget(&[PathBuf::from(r"C:\A")]);
         assert!(s.items.is_empty(), "a delete takes away what it found");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_unreadable_store_is_not_overwritten_on_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rf-tags-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tags.json");
+
+        let mut original = TagStore::default();
+        let custom_id = original.add("Client", 0x123456);
+        original.toggle(&[PathBuf::from(r"C:\Work\keep.txt")], custom_id);
+        original.save(&file).unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut loaded = TagStore::load(&file);
+        drop(lock);
+
+        assert!(loaded.items.is_empty());
+        loaded.toggle(&[PathBuf::from(r"C:\Work\new.txt")], 1);
+        let err = loaded.save(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let recovered = TagStore::load(&file);
+        assert!(
+            recovered
+                .defs
+                .iter()
+                .any(|d| d.id == custom_id && d.name == "Client")
+        );
+        assert!(recovered.has(Path::new(r"C:\Work\keep.txt"), custom_id));
+        assert!(!recovered.has(Path::new(r"C:\Work\new.txt"), 1));
+        recovered.save(&file).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue 4904: removing all tags clears every tag from the selected items only, without touching other items or tagged
+    /// children inside a selected folder.
+    #[test]
+    fn clear_removes_every_tag_from_selected_paths_only() {
+        let p = |x: &str| PathBuf::from(x);
+        let mut s = TagStore::default();
+        let a = p(r"C:\Work\a.txt");
+        let b = p(r"C:\Work\b.txt");
+        let folder = p(r"C:\Work\Folder");
+        let inside = p(r"C:\Work\Folder\child.txt");
+        let other = p(r"C:\Work\keep.txt");
+
+        assert!(!s.any_tagged(&[]));
+        assert!(!s.any_tagged(&[a.clone(), b.clone()]));
+
+        s.toggle(&[a.clone()], 1);
+        s.toggle(&[a.clone()], 2);
+        s.toggle(&[folder.clone()], 3);
+        s.toggle(&[inside.clone()], 4);
+        s.toggle(&[other.clone()], 5);
+
+        // mixed selection (one tagged, one untagged) and different letter case still count as tagged
+        assert!(s.any_tagged(&[b.clone(), p(r"c:\work\A.TXT")]));
+        assert!(!s.any_tagged(&[b.clone()]));
+
+        s.clear(&[p(r"c:\work\A.TXT"), b.clone(), folder.clone()]);
+        assert!(!s.any_tagged(&[a.clone(), b.clone(), folder.clone()]));
+        assert!(s.tags_of(&a).is_empty());
+        assert!(s.tags_of(&folder).is_empty());
+        // a tagged child inside the cleared folder and an unselected sibling keep their tags
+        assert_eq!(s.tags_of(&inside), &[4]);
+        assert_eq!(s.tags_of(&other), &[5]);
     }
 }
